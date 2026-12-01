@@ -1,0 +1,2146 @@
+// ==UserScript==
+// @name         Grepolis Advanced Attack Planner
+// @author       Krideri
+// @version      1.0.1
+// @description  Adds travel times to the Attack Planner, marks which cities make your time limit, and fills the planner form for the cities you pick. Also shows the selected cities as cards, with forum code or an image to share.
+// @match        *://*.grepolis.com/game/*
+// @grant        GM_xmlhttpRequest
+// @grant        unsafeWindow
+// @connect      innogamescdn.com
+// ==/UserScript==
+
+(function () {
+  'use strict';
+
+  // With a userscript grant the script runs in a sandbox, where `window` is not the page's own. The game's
+  // objects (ITowns, GameData, HelperTown ...) are read from the page's real window instead.
+  const pageWin = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+
+  const VERSION = '1.0.1';
+  const STORE = 'apRangeManager.v2';
+  const DEFAULTS = {
+    mode: 'max',                                  // 'max' = max travel time, 'arrive' = arrive by clock time
+    time: '',
+    route: 'auto',                                // 'auto' = sea when the city is on another island than the target
+    excluded: [],
+    anchorMax: 1,                                 // stacks this small count as anchors
+    sort: 'fast',                                 // cards order: 'fast' = fastest first, 'slack' = closest to the deadline
+    late: 'show',                                 // 'hide' = leave cities that miss the deadline out of the cards
+    timesOnly: false,                             // forum code: travel times only, no troops
+    type: 'attack',                               // command type every Fill selects: 'attack' or 'support'
+  };
+
+  function load() {
+    try { return JSON.parse(localStorage.getItem(STORE)) || {}; } catch (e) { return {}; }
+  }
+  function save() {
+    try { localStorage.setItem(STORE, JSON.stringify(state)); } catch (e) { /* ignore */ }
+  }
+  const state = Object.assign({}, DEFAULTS, load());
+  const cache = new Map();    // town id -> latest data seen for that city (the planner only renders visible rows)
+  const checked = new Set();  // town ids ticked for the cards view
+  const target = { id: null, name: '' };            // the planner's target town, for the forum header
+  const doneIds = new Set();              // cities whose command was added (for the "fill next" bar)
+  let pending = null;                     // { id, kind }: the city just filled, waiting for the add button
+  let lastKind = 'main';                  // 'main' or the anchor unit id of the last Fill; the next city follows it
+  let queueIds = [];                      // city ids in the order the cards are shown
+  let warnedLegacy = false;
+  let lastRoot = null, lastGroup = null;  // used to drop selections when the list changes
+
+  // ---------- pure helpers (easy to test in isolation) ----------
+
+  /** "HH:MM:SS" or "MM:SS" -> seconds, null if invalid */
+  function parseDuration(str) {
+    const parts = String(str).trim().split(':').map(Number);
+    if (!parts.length || parts.length > 3 || parts.some(n => !Number.isFinite(n) || n < 0)) return null;
+    return parts.reduce((acc, n) => acc * 60 + n, 0);
+  }
+
+  /** clock input "HH:MM:SS" or "HH:MM" -> seconds since midnight, null if invalid */
+  function parseClock(str) {
+    const parts = String(str).trim().split(':').map(Number);
+    if (parts.length < 2 || parts.length > 3 || parts.some(n => !Number.isFinite(n) || n < 0)) return null;
+    const [h, m, s = 0] = parts;
+    return h * 3600 + m * 60 + s;
+  }
+
+  const pad = n => String(n).padStart(2, '0');
+  function fmtDuration(sec) {
+    return pad(Math.floor(sec / 3600)) + ':' + pad(Math.floor(sec / 60) % 60) + ':' + pad(sec % 60);
+  }
+  /** HH:MM:SS from a Date whose UTC fields hold wall-clock time (see "game clock" below). */
+  function fmtClock(date) {
+    return pad(date.getUTCHours()) + ':' + pad(date.getUTCMinutes()) + ':' + pad(date.getUTCSeconds());
+  }
+
+  // Unit classes. By sea, land units ride on transport boats, so only the boats set the pace.
+  // Over land, ships are irrelevant. Flying units are counted on both routes (my understanding
+  // of how they travel; adjust the list if your world behaves differently).
+  const NAVAL = ['attack_ship', 'trireme', 'bireme', 'demolition_ship', 'colonize_ship',
+    'big_transporter', 'small_transporter', 'sea_monster', 'siren'];
+  const FLYING = ['manticore', 'harpy', 'pegasus', 'griffin'];
+
+  function counts(unitId, route) {
+    if (FLYING.includes(unitId)) return true;
+    return route === 'sea' ? NAVAL.includes(unitId) : !NAVAL.includes(unitId);
+  }
+
+  /** Decoded data of a gp_town_link href (#base64 JSON), or null. */
+  function linkData(link) {
+    try { return JSON.parse(atob((link.getAttribute('href') || '').replace(/^#/, ''))); } catch (e) { return null; }
+  }
+
+  /** Island coordinates from a gp_town_link (ix/iy), or null. */
+  function islandOf(link) {
+    const data = linkData(link);
+    return data && Number.isFinite(data.ix) && Number.isFinite(data.iy) ? data.ix + ',' + data.iy : null;
+  }
+
+  /** Town id from a gp_town_link, or null. */
+  function townIdOf(link) {
+    const data = linkData(link);
+    return data && Number.isFinite(data.id) ? data.id : null;
+  }
+
+  /** 'sea' or 'land' for one city. Auto: same island as the target = land, otherwise sea. */
+  function routeFor(townIsland, targetIsland) {
+    if (state.route === 'sea' || state.route === 'land') return state.route;
+    if (!townIsland || !targetIsland) return 'sea';
+    return townIsland === targetIsland ? 'land' : 'sea';
+  }
+
+  /** Auto only: a city on the target's island that has ships but nothing that can go over land sends by sea. */
+  function autoRoute(route, stock) {
+    if (state.route !== 'auto' || route !== 'land') return route;
+    const canGoByLand = stock.some(u => counts(u.id, 'land'));
+    return !canGoByLand && stock.some(u => NAVAL.includes(u.id)) ? 'sea' : route;
+  }
+
+  // ---------- game clock ----------
+  // "Arrive by" times are in the world's server time, not in your PC's time zone. Wall-clock times are
+  // therefore kept as a Date whose UTC fields hold the server's clock fields (so no time-zone maths).
+  // Where the server clock comes from, best first: the clock shown in the game's own top bar (read from
+  // the page), the game's clock data, and as a last resort the PC clock. Nothing here asks the server for
+  // anything; it only reads what the page already has.
+
+  const clock = { offsetMs: -new Date().getTimezoneOffset() * 60000, src: 'pc', el: null, lastScan: 0 };
+
+  /** Pieces of a server clock text like "02:10:30 30/11/2026": time, plus the date when it is shown. */
+  function parseServerText(text) {
+    const t = /(\d{1,2}):(\d{2}):(\d{2})/.exec(String(text));
+    if (!t) return null;
+    const dmy = /(\d{1,2})[\/.\-](\d{1,2})[\/.\-](\d{4})/.exec(text);
+    const ymd = /(\d{4})-(\d{2})-(\d{2})/.exec(text);
+    const out = { h: +t[1], m: +t[2], s: +t[3], y: null, mo: null, d: null };
+    if (dmy) { out.d = +dmy[1]; out.mo = +dmy[2]; out.y = +dmy[3]; }
+    else if (ymd) { out.y = +ymd[1]; out.mo = +ymd[2]; out.d = +ymd[3]; }
+    return out;
+  }
+
+  /** Wall-clock ms for parsed clock pieces. Without a date, the day closest to the PC's day is used. */
+  function wallMsOf(p, nowWall) {
+    if (p.y != null) return Date.UTC(p.y, p.mo - 1, p.d, p.h, p.m, p.s);
+    const day = Math.floor(nowWall / 86400000) * 86400000;
+    const tod = (p.h * 3600 + p.m * 60 + p.s) * 1000;
+    return [-1, 0, 1].map(k => day + k * 86400000 + tod).sort((a, b) => Math.abs(a - nowWall) - Math.abs(b - nowWall))[0];
+  }
+
+  function findClockEl() {
+    const sel = '.server_time_area, #server_time, [class*="server_time"], [class*="servertime"]';
+    for (const el of document.querySelectorAll(sel)) if (parseServerText(el.textContent)) return el;
+    return null;
+  }
+
+  /** Re-read the game's server clock. Cheap; called on every update. */
+  function syncClock() {
+    const pcWall = Date.now() - new Date().getTimezoneOffset() * 60000;
+    try {
+      if ((!clock.el || !clock.el.isConnected) && Date.now() - clock.lastScan > 1500) {
+        clock.lastScan = Date.now();
+        clock.el = findClockEl();
+      }
+      if (clock.el && clock.el.isConnected) {
+        const p = parseServerText(clock.el.textContent);
+        if (p) {
+          // The display shows whole seconds, so the real time is about half a second later.
+          clock.offsetMs = wallMsOf(p, pcWall) + 500 - Date.now();
+          clock.src = 'page';
+          return;
+        }
+      }
+      const now = Number(pageWin.Timestamp && pageWin.Timestamp.now && pageWin.Timestamp.now());
+      const off = Number(pageWin.Game && pageWin.Game.server_gmt_offset);
+      if (Number.isFinite(now) && now > 1e9 && Number.isFinite(off)) {
+        clock.offsetMs = (now + off) * 1000 - Date.now();
+        clock.src = 'data';
+        return;
+      }
+    } catch (e) { /* fall back to the PC clock */ }
+    clock.offsetMs = -new Date().getTimezoneOffset() * 60000;
+    clock.src = 'pc';
+  }
+
+  /** Server wall-clock "now" in ms (UTC fields = the server's clock fields). */
+  const wallNow = () => Date.now() + clock.offsetMs;
+
+  /** Current limit as { remaining (seconds), arrive (wall-clock Date|null) } or null. */
+  function currentLimit() {
+    if (!state.time.trim()) return null;
+    if (state.mode === 'max') {
+      const s = parseDuration(state.time);
+      return s == null ? null : { remaining: s, arrive: null };
+    }
+    const s = parseClock(state.time);
+    if (s == null) return null;
+    const now = wallNow();
+    let at = Math.floor(now / 86400000) * 86400000 + (s % 86400) * 1000;
+    if (at <= now) at += 86400000;      // already passed today: tomorrow
+    return { remaining: (at - now) / 1000, arrive: new Date(at) };
+  }
+
+  // ---------- reading the planner DOM ----------
+
+  /** Units for one city row. Uses typed amounts if any were entered in that row, else everything present.
+   *  With ignoreTyped, always the full stock of the city (what the cards and Fill planner work from). */
+  function readUnits(box, ignoreTyped) {
+    const typed = {};
+    box.querySelectorAll('.textboxes_row .textbox[data-unitid] input').forEach(input => {
+      const unit = input.closest('.textbox').dataset.unitid;
+      const raw = input.value.trim();
+      if (/^max$/i.test(raw)) typed[unit] = 1;
+      else if (parseInt(raw, 10) > 0) typed[unit] = parseInt(raw, 10);
+    });
+    const useTyped = !ignoreTyped && Object.keys(typed).length > 0;
+
+    const units = [];
+    box.querySelectorAll('td.duration[data-unitid]').forEach(td => {
+      const id = td.dataset.unitid;
+      const seconds = parseDuration(td.textContent);
+      if (seconds == null) return;
+      const amount = useTyped ? (typed[id] || 0) : (parseInt(td.dataset.totalamount, 10) || 0);
+      units.push({ id, seconds, amount });
+    });
+    return units;
+  }
+
+  // ---------- UI ----------
+
+  function injectStyle() {
+    if (document.getElementById('apm-rm-style')) return;
+    const css = `
+      /* An older copy of this script (class names starting with ap-) may still be installed. It keeps its own
+         tick list, so its boxes would fight with these: hide its UI and undo its dimming. */
+      .ap-rm-panel, .ap-badge, .ap-cb { display:none !important; }
+      .ap-late { opacity:1 !important; }
+      .apm-rm-panel { position:absolute; left:0; right:0; bottom:0; z-index:50; box-sizing:border-box;
+        display:grid; grid-template-columns:auto minmax(0,1fr); grid-template-rows:26px auto;
+        column-gap:8px; row-gap:0; align-items:center; padding:3px 8px;
+        background:#f3deaa; color:#3b2a0f; border-top:2px solid #c0a368;
+        font:11px/1.3 Verdana,sans-serif; }
+      .apm-rm-panel .dropdown { cursor:pointer; }
+      .apm-rm-controls { grid-column:1; grid-row:1; display:flex; align-items:center; gap:6px; }
+      .apm-rm-actions { grid-column:1; grid-row:2; display:flex; align-items:center; gap:4px; }
+      .apm-rm-right { grid-column:2; grid-row:1 / span 2; align-self:start; display:flex; flex-wrap:wrap;
+        align-content:flex-start; align-items:center; gap:4px 2px; padding-top:2px; min-width:0; }
+      .apm-rm-chips { display:contents; }
+      .apm-rm-chip { width:22px; height:22px; overflow:hidden; cursor:pointer; border:1px solid #8a6a2c; }
+      .apm-rm-chip .unit_icon40x40 { transform:scale(.55); transform-origin:0 0; pointer-events:none; }
+      .apm-rm-chip.off { opacity:.35; border-color:#a33; }
+      .apm-rm-status { margin-left:auto; padding-left:8px; white-space:nowrap; font-weight:bold; }
+      .apm-rm-ver { opacity:.55; font-size:9px; white-space:nowrap; }
+      .apm-rm-clock { font-size:10px; white-space:nowrap; padding-left:6px; }
+      .apm-rm-clock.pc { color:#9a2222; font-weight:bold; }
+      .apm-rm-ver.warn { opacity:1; color:#9a2222; font-weight:bold; font-size:10px; }
+      .apm-rm-list { position:fixed; z-index:100004; background:#f9e9bd; border:1px solid #8a6a2c;
+        box-shadow:0 2px 6px rgba(0,0,0,.45); font:11px Verdana,sans-serif; color:#3b2a0f; }
+      .apm-rm-list div { padding:3px 10px; cursor:pointer; white-space:nowrap; }
+      .apm-rm-list div:hover, .apm-rm-list div.sel { background:#e3c77d; }
+      .apm-badge { position:absolute; right:4px; bottom:2px; padding:0 4px; border-radius:3px;
+        font:bold 10px/14px Verdana,sans-serif; background:#ddd; color:#222; }
+      .apm-badge.ok { background:#3c9a3c; color:#fff; }
+      .apm-badge.late { background:#a33; color:#fff; }
+      .apm-badge.apm-empty { background:#d9730d; color:#fff; }
+      .apm-badge.apm-top { top:2px; bottom:auto; right:20px; }
+      .apm-late { opacity:.4; }
+      .apm-cb { position:absolute; right:3px; top:3px; margin:0; cursor:pointer; }
+      .apm-ov { position:fixed; top:0; left:0; right:0; bottom:0; z-index:100001; background:rgba(0,0,0,.6);
+        display:flex; flex-direction:column; align-items:center; justify-content:center; gap:10px; }
+      .apm-ov-panel { display:flex; flex-direction:column; width:max-content; max-width:96vw;
+        border:2px solid #c0a368; background:#d8b97a; }
+      .apm-ov-scroll { max-height:52vh; overflow:auto; background:#d8b97a; }
+      .apm-ov-foot { padding:6px 8px; background:#f3deaa; border-top:1px solid #8a6a2c; color:#3b2a0f; }
+      .apm-ov-drop { margin-top:6px; }
+      .apm-ov-drop .apm-ov-bar { margin-bottom:6px; }
+      .apm-spacer { flex:1 1 auto; }
+      .apm-ov-bar { display:flex; flex-wrap:wrap; align-items:center; gap:6px 8px; }
+      .apm-hidden-note { font:10px Verdana,sans-serif; opacity:.8; white-space:nowrap; }
+      .apm-none { grid-column:1 / -1; padding:24px; font:12px Verdana,sans-serif; color:#3b2a0f; }
+      .apm-carry { color:#9a2222; font-size:9px; margin:0 0 3px; }
+      .apm-carry.unsure { color:#7a6a4a; }
+      .apm-card.done { opacity:.55; }
+      .apm-nextbar { grid-column:1 / -1; grid-row:3; display:flex; align-items:center; flex-wrap:nowrap;
+        gap:6px 8px; margin:3px -8px -3px; padding:4px 8px; min-width:0; overflow:hidden; background:#f3deaa; color:#3b2a0f;
+        border-top:1px solid #c0a368; font:11px Verdana,sans-serif; }
+      /* The game's horizontal slider is hidden (it stays in the page so it can still be scrolled from code);
+         the unit table is dragged with the mouse instead. */
+      .attack_planner .scrollbar-native.horizontal.apm-hs { height:0 !important; min-height:0 !important;
+        overflow:hidden !important; border:0 !important; margin:0 !important; padding:0 !important;
+        opacity:0 !important; pointer-events:none !important; }
+      body.apm-dragging, body.apm-dragging * { cursor:grabbing !important; user-select:none !important; }
+      .apm-nextbar > * { flex:0 0 auto; }
+      .apm-nextbar > .apm-nextfill { flex:0 1 auto; min-width:90px; }
+      .apm-nextbar > .apm-nextinfo { order:9; flex:1 1 0; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+      .apm-nextbar > .apm-nextgap { width:320px; flex:0 1 auto; min-width:0; }
+      .apm-nextbar.apm-float { position:fixed; left:50%; bottom:20px; transform:translateX(-50%); z-index:100002;
+        grid-column:auto; grid-row:auto; max-width:92vw; margin:0; padding:6px 10px; border:2px solid #c0a368;
+        border-radius:4px; box-shadow:0 2px 8px rgba(0,0,0,.5); }
+      .apm-ov-anchor { display:flex; align-items:center; gap:4px; color:#3b2a0f; font:11px Verdana,sans-serif; }
+      .apm-times { margin:0 0 6px; }
+      .apm-time-row { display:flex; justify-content:space-between; gap:6px; font-weight:bold; }
+      .apm-time-label { flex:1 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+      .apm-fillbtn { flex:0 0 auto; }
+      .apm-fillbtn.apm-zoom { zoom:.75; }
+      .apm-time-row { align-items:center; }
+      .apm-toast { position:fixed; left:50%; bottom:76px; transform:translateX(-50%); z-index:100003;
+        max-width:80vw; padding:6px 12px; border-radius:4px; background:#2f6b2f; color:#fff;
+        font:12px/1.35 Verdana,sans-serif; box-shadow:0 2px 8px rgba(0,0,0,.5); }
+      .apm-toast.bad { background:#9a2222; }
+      .apm-time-leave { text-align:right; font-size:9px; opacity:.75; margin-bottom:2px; }
+      .apm-ov-code { display:block; width:100%; height:84px; box-sizing:border-box; resize:vertical;
+        font:11px/1.3 monospace; }
+      .apm-ov-hint { color:#f4e6bd; font:11px Verdana,sans-serif; }
+      .apm-sheet { display:grid; gap:8px; padding:8px; background:#d8b97a; width:max-content; }
+      .apm-card { box-sizing:border-box; width:188px; background:#f3deaa; border:1px solid #8a6a2c;
+        padding:0 6px 6px; font:11px Verdana,sans-serif; color:#3b2a0f; }
+      .apm-card-head { display:flex; justify-content:space-between; gap:6px; margin:0 -6px 6px;
+        padding:4px 6px; background:#e2c27d; font-weight:bold; }
+      .apm-card-name { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+      .apm-card-name a.apm-town-link { color:inherit; text-decoration:none; cursor:pointer; }
+      .apm-card-name a.apm-town-link:hover { text-decoration:underline; }
+      .apm-card-time { white-space:nowrap; }
+      .apm-card-time.ok { color:#1f6b1f; }
+      .apm-card-time.late { color:#9a2222; }
+      .apm-grid { display:grid; grid-template-columns:repeat(4, 40px); gap:3px; }
+      .apm-card-sep { height:1px; background:#b8924a; margin:5px 0; }
+      .apm-u { position:relative; width:40px; height:40px; box-shadow:0 0 0 1px #5a4220; }
+      .apm-n { position:absolute; right:2px; bottom:1px; font:bold 12px Verdana,sans-serif; color:#fff;
+        pointer-events:none;
+        text-shadow:-1px -1px 0 #2a1c08, 1px -1px 0 #2a1c08, -1px 1px 0 #2a1c08, 1px 1px 0 #2a1c08; }
+    `;
+    const style = document.createElement('style');
+    style.id = 'apm-rm-style';
+    style.textContent = css;
+    document.head.appendChild(style);
+  }
+
+  function visibleUnitIds(root) {
+    return Array.from(root.querySelectorAll('.units_header td[data-unitid]'))
+      .filter(td => !td.classList.contains('hidden'))
+      .map(td => td.dataset.unitid);
+  }
+
+  // ---------- native-looking controls ----------
+  // These reuse the game's own markup (.textbox / .dropdown) so the game's CSS styles them.
+  // The behaviour is ours, so nothing depends on the game's component JavaScript.
+
+  function buildTextbox(value, placeholder, onInput, width) {
+    const el = document.createElement('div');
+    el.className = 'textbox';
+    el.style.width = width + 'px';
+    el.innerHTML =
+      '<div class="left"></div><div class="right"></div>' +
+      '<div class="middle"><div class="initial-message-box js-empty"></div>' +
+      '<input type="text" maxlength="10"></div>';
+    const input = el.querySelector('input');
+    const hint = el.querySelector('.initial-message-box');
+    hint.textContent = placeholder;
+    const sync = () => {
+      const empty = !input.value;
+      el.classList.toggle('initial-message', empty);
+      hint.style.display = empty ? '' : 'none';
+    };
+    input.value = value;
+    sync();
+    input.addEventListener('input', () => { sync(); onInput(input.value); });
+    hint.addEventListener('click', () => input.focus());
+    return el;
+  }
+
+  let openListEl = null;
+  function closeList() {
+    if (openListEl) { openListEl.remove(); openListEl = null; }
+  }
+
+  function openList(anchor, options, current, pick) {
+    closeList();
+    const list = document.createElement('div');
+    list.className = 'apm-rm-list';
+    options.forEach(o => {
+      const item = document.createElement('div');
+      item.textContent = o.name;
+      if (o.value === current) item.className = 'sel';
+      item.addEventListener('click', ev => { ev.stopPropagation(); pick(o.value); closeList(); });
+      list.appendChild(item);
+    });
+    document.body.appendChild(list);
+    const r = anchor.getBoundingClientRect();
+    list.style.minWidth = r.width + 'px';
+    list.style.left = r.left + 'px';
+    const h = list.offsetHeight;
+    // The panel is at the bottom of the window, so open upwards when there is room.
+    list.style.top = (r.top - h >= 0 ? r.top - h : r.bottom) + 'px';
+    openListEl = list;
+    setTimeout(() => document.addEventListener('click', closeList, { once: true }), 0);
+  }
+
+  function buildDropdown(options, getValue, onChange, width) {
+    const el = document.createElement('div');
+    el.className = 'dropdown default';
+    el.style.width = width + 'px';
+    el.innerHTML =
+      '<div class="border-left"></div><div class="border-right"></div>' +
+      '<div class="caption"></div><div class="arrow"></div>';
+    const caption = el.querySelector('.caption');
+    const sync = () => {
+      const o = options.find(x => x.value === getValue()) || options[0];
+      setText(caption, o.name);
+    };
+    el.addEventListener('click', ev => {
+      ev.stopPropagation();
+      openList(el, options, getValue(), v => { onChange(v); sync(); });
+    });
+    sync();
+    return el;
+  }
+
+  function ensurePanel(root) {
+    // The panel lives next to the planner (not inside it), as a row along the bottom of the window.
+    const host = root.parentElement;
+    let panel = host.querySelector(':scope > .apm-rm-panel');
+    if (!panel) {
+      if (getComputedStyle(host).position === 'static') host.style.position = 'relative';
+      panel = document.createElement('div');
+      panel.className = 'apm-rm-panel';
+
+      const modeDd = buildDropdown(
+        [{ value: 'max', name: 'Max travel time' }, { value: 'arrive', name: 'Arrive by' }],
+        () => state.mode, v => { state.mode = v; save(); run(); }, 120);
+      const timeBox = buildTextbox(state.time, 'HH:MM:SS',
+        v => { state.time = v; save(); run(); }, 80);
+      const routeDd = buildDropdown(
+        [{ value: 'auto', name: 'Auto' }, { value: 'sea', name: 'Sea' }, { value: 'land', name: 'Land' }],
+        () => state.route, v => { state.route = v; save(); run(); }, 70);
+
+      const typeDd = buildDropdown(
+        [{ value: 'attack', name: 'Attack' }, { value: 'support', name: 'Support' }],
+        () => state.type, v => { state.type = v; save(); applyTypeToOpenForm(); }, 78);
+      typeDd.title = 'Command type that Fill and Fill next select in the planner';
+
+      const chipsEl = document.createElement('div');
+      chipsEl.className = 'apm-rm-chips';
+      chipsEl.addEventListener('click', ev => {
+        const chip = ev.target.closest('.apm-rm-chip');
+        if (!chip) return;
+        const id = chip.dataset.u;
+        state.excluded = state.excluded.includes(id)
+          ? state.excluded.filter(x => x !== id)
+          : state.excluded.concat(id);
+        save(); run();
+      });
+      const statusEl = document.createElement('div');
+      statusEl.className = 'apm-rm-status';
+
+      const checkBtn = buildButton('Check fits', checkFits, 84);
+      checkBtn.classList.add('apm-rm-fits');
+      const clearBtn = buildButton('Clear', () => { checked.clear(); doneIds.clear(); pending = null; hideNextBar(); run(); }, 56);
+      const exportBtn = buildButton('Show cards (0)', showCards, 104);
+      exportBtn.classList.add('apm-rm-export');
+
+      // Left: settings on top, buttons below. Right: the unit icons flow along the top line and wrap
+      // onto the line beside the buttons; the result text trails the last icon.
+      const controls = document.createElement('div');
+      controls.className = 'apm-rm-controls';
+      controls.append(modeDd, timeBox, routeDd, typeDd);
+      const actions = document.createElement('div');
+      actions.className = 'apm-rm-actions';
+      actions.append(checkBtn, clearBtn, exportBtn);
+      const verEl = document.createElement('div');
+      verEl.className = 'apm-rm-ver';
+      verEl.textContent = 'v' + VERSION;
+      const right = document.createElement('div');
+      right.className = 'apm-rm-right';
+      const clockEl = document.createElement('div');
+      clockEl.className = 'apm-rm-clock';
+      right.append(chipsEl, statusEl, clockEl, verEl);
+      panel.append(controls, actions, right);
+      host.appendChild(panel);
+      // Filling the form focuses its inputs, which can scroll this (overflow hidden) window sideways and
+      // push the panel out of view. Nothing here should ever scroll, so snap it back.
+      host.addEventListener('scroll', () => {
+        if (host.scrollLeft) host.scrollLeft = 0;
+        if (host.scrollTop) host.scrollTop = 0;
+      });
+      // Window resizes change how the icons wrap, so keep the reserved height in step.
+      if (typeof ResizeObserver === 'function') new ResizeObserver(schedule).observe(panel);
+      panel.querySelectorAll('.button_new').forEach(fitButton);
+    }
+
+    // (Re)build unit chips when the set of visible unit columns changes.
+    const ids = visibleUnitIds(root);
+    const sig = ids.join(',');
+    const chips = panel.querySelector('.apm-rm-chips');
+    if (chips.dataset.sig !== sig) {
+      chips.dataset.sig = sig;
+      chips.textContent = '';
+      ids.forEach(id => {
+        const chip = document.createElement('div');
+        chip.className = 'apm-rm-chip';
+        chip.dataset.u = id;
+        chip.title = id;
+        const icon = document.createElement('div');
+        icon.className = 'unit_icon40x40 ' + id;
+        chip.appendChild(icon);
+        chips.appendChild(chip);
+      });
+    }
+    chips.querySelectorAll('.apm-rm-chip').forEach(chip => {
+      chip.classList.toggle('off', state.excluded.includes(chip.dataset.u));
+    });
+
+    // Reserve the panel's height so it sits under the planner instead of covering it.
+    // The planner's inner parts (table area, horizontal slider) are likely absolutely positioned,
+    // so the planner itself must be their reference box for the shorter height to reach them.
+    const h = panel.offsetHeight;
+    if (h) {
+      if (getComputedStyle(root).position === 'static') root.style.position = 'relative';
+      if (root.dataset.apmH !== String(h)) {
+        root.dataset.apmH = String(h);
+        root.style.setProperty('height', 'calc(100% - ' + h + 'px)', 'important');
+      }
+    }
+    return panel;
+  }
+
+  // ---------- image export ----------
+  // Shows the ticked cities as unit-strength cards (unit icon with the amount in its corner, like the
+  // game's own unit overview). Built from the page's own CSS, so this script makes no network requests.
+
+  function buildButton(label, onClick, width) {
+    const el = document.createElement('div');
+    el.className = 'button_new';
+    el.style.width = width + 'px';
+    el.style.cursor = 'pointer';
+    el.innerHTML =
+      '<div class="left"></div><div class="right"></div>' +
+      '<div class="caption js-caption"><span class="apm-btn-label"></span><div class="effect js-effect"></div></div>';
+    el.querySelector('.apm-btn-label').textContent = label;
+    el.addEventListener('click', ev => { ev.stopPropagation(); onClick(); });
+    return el;
+  }
+
+  /** Size a button to its label (the game's button style clips long text with "..."). */
+  function fitButton(el) {
+    const label = el.querySelector('.apm-btn-label');
+    const caption = el.querySelector('.caption');
+    if (!label || !caption || !el.isConnected) return;
+    if (el.dataset.fit === label.textContent) return;
+    el.style.width = '800px';
+    const natural = Math.ceil(label.getBoundingClientRect().width);
+    if (!natural) return; // not visible yet (window hidden); try again on the next update
+    // Space the button needs around the text: whatever the caption does not get, plus its padding.
+    const cs = getComputedStyle(caption);
+    let extra = (800 - caption.getBoundingClientRect().width) +
+      (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
+    if (!(extra >= 0 && extra <= 200)) extra = 48;
+    let w = Math.ceil(natural + extra + 6);
+    el.style.width = w + 'px';
+    const clipped = () => [el, caption, label].some(n => n.scrollWidth > n.clientWidth + 1) ||
+      label.getBoundingClientRect().right > caption.getBoundingClientRect().right + 1;
+    while (clipped() && w < natural + extra + 120) {
+      w += 4;
+      el.style.width = w + 'px';
+    }
+    el.dataset.fit = label.textContent;
+  }
+
+  function ensureCheckbox(townBox) {
+    let cb = townBox.querySelector('.apm-cb');
+    if (!cb) {
+      cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.className = 'apm-cb';
+      cb.title = 'Include in image export';
+      cb.addEventListener('click', ev => ev.stopPropagation());
+      cb.addEventListener('change', () => {
+        // Look the id up now: the game may reuse this row for another city after scrolling.
+        const holder = townBox.closest('.helper_row');
+        const id = holder && holder.dataset.town_id;
+        if (!id) return;
+        if (cb.checked) checked.add(id); else checked.delete(id);
+        run();
+      });
+      townBox.appendChild(cb);
+    }
+    const holder = townBox.closest('.helper_row');
+    const want = !!(holder && checked.has(holder.dataset.town_id));
+    if (cb.checked !== want) cb.checked = want;
+  }
+
+  /** The planner only renders the rows on screen, so walk its list from top to bottom once to let every
+   *  city be read into the cache, then put the scroll position back. */
+  let scanning = false;
+  async function scanAll() {
+    const root = document.querySelector('.attack_planner');
+    await clearSearch(root);   // a leftover name would leave only that city to read
+    const sc = listScroller(root);
+    if (!sc) return;
+    const keep = sc.scrollTop;
+    // Which cities are drawn right now; used to wait until the game has redrawn after each scroll.
+    const sig = () => Array.from(root.querySelectorAll('.units_info .helper_row[data-town_id]'))
+      .map(r => r.dataset.town_id).join(',');
+    const settle = async (before, maxMs) => {
+      const end = Date.now() + maxMs;
+      await sleep(80);
+      while (Date.now() < end && sig() === before) await sleep(60);
+      await sleep(120);   // let the rows fill in
+    };
+    const step = Math.max(40, Math.floor(sc.clientHeight * 0.5));
+    sc.scrollTop = 0;
+    await settle('', 500);
+    run();
+    for (let top = step; top <= sc.scrollHeight; top += step) {
+      const before = sig();
+      sc.scrollTop = top;
+      await settle(before, 600);
+      run();
+    }
+    // Go back to where the list was, and make sure the game really redraws the rows there.
+    sc.scrollTop = 0;
+    await sleep(150);
+    sc.scrollTop = keep;
+    sc.dispatchEvent(new Event('scroll'));
+    for (let i = 0; i < 20 && !sig(); i++) await sleep(60);
+    await sleep(250);
+    run();
+  }
+
+  async function checkFits() {
+    if (scanning || filling) return;
+    scanning = true;
+    const label = document.querySelector('.apm-rm-panel .apm-rm-fits .apm-btn-label');
+    if (label) label.textContent = 'Scanning...';
+    try { await scanAll(); } catch (e) { console.debug('[planner script] scan failed', e); }
+    scanning = false;
+    if (label) label.textContent = 'Check fits';
+    cache.forEach((c, id) => { if (c.status === 'ok') checked.add(id); });
+    run();
+  }
+
+  /** By sea with no boat that can carry anything: the land troops cannot go, so they are left out. */
+  function noTransport(c) {
+    return c.route === 'sea' &&
+      !c.units.some(u => NAVAL.includes(u.id) && u.amount > 0 && (unitStat(u.id, 'capacity') || 0) > 0);
+  }
+
+  function splitUnits(c) {
+    const stay = noTransport(c);
+    return {
+      land: c.units.filter(u => !NAVAL.includes(u.id) && !(stay && !FLYING.includes(u.id))),
+      naval: c.units.filter(u => NAVAL.includes(u.id)),
+    };
+  }
+
+  // ---------- anchors ----------
+  // An "anchor" is a small stack (anchorMax units or fewer, e.g. 1 fire ship or 1 transport boat) that
+  // is sent along only to slow a group down. A city therefore has several possible travel times: the
+  // main force on its own, and the time with each slower anchor added.
+
+  function unitName(id) {
+    try {
+      const u = pageWin.GameData && pageWin.GameData.units && pageWin.GameData.units[id];
+      if (u && u.name) return u.name;
+    } catch (e) { /* fall through to the plain id */ }
+    return id.replace(/_/g, ' ');
+  }
+
+  /** Travel-time options for one remembered city: [{ label, seconds, anchor, time, status, leave }]. */
+  function cityOptions(c, anchorMax, limit) {
+    // The unit icons in the strip (excluded units) only shape the main force. Small stacks are always
+    // offered as anchors, so an excluded big transporter still shows up as an anchor option.
+    const units = c.units.filter(u => counts(u.id, c.route));
+    const main = units.filter(u => u.amount > anchorMax && !state.excluded.includes(u.id));
+    const anchors = units.filter(u => u.amount <= anchorMax);
+    const base = main.reduce((m, u) => Math.max(m, u.seconds), 0);
+
+    const found = [];
+    if (main.length) found.push({ label: 'Main force', seconds: base, anchor: false, ids: [] });
+    anchors.forEach(a => {
+      if (main.length && a.seconds <= base) return;  // not slower than the main force: changes nothing
+      const name = unitName(a.id);
+      const same = found.find(o => o.anchor && o.seconds === a.seconds);
+      if (same) { same.label += ' / ' + name; same.ids.push(a.id); }
+      else found.push({ label: name, seconds: a.seconds, anchor: true, ids: [a.id] });
+    });
+    found.sort((x, y) => x.seconds - y.seconds);
+
+    return found.map(o => {
+      const status = !limit ? 'none' : o.seconds <= limit.remaining ? 'ok' : 'late';
+      const leave = status === 'ok' && limit.arrive
+        ? fmtClock(new Date(limit.arrive.getTime() - o.seconds * 1000)) : '';
+      return Object.assign(o, { time: fmtDuration(o.seconds), status, leave, carry: carryCheck(c, o) });
+    });
+  }
+
+  // ---------- fill planner ----------
+  // Puts one city's amounts (and the arrival time) into the planner's own form. It only types into the
+  // fields; adding the command stays a click on the game's own "add" button, so one click = one command.
+
+  /** What a city sends for one option: every stack above the anchor size (boats and troops by sea,
+   *  land units only over land) plus the chosen anchor. Units unticked in the strip stay home. */
+  function unitsToSend(c, opt) {
+    const anchorLike = u => counts(u.id, c.route) && u.amount <= state.anchorMax;
+    const stay = noTransport(c);
+    const send = c.units
+      .filter(u => (c.route === 'sea' || !NAVAL.includes(u.id)) && !state.excluded.includes(u.id) && !anchorLike(u))
+      .filter(u => !(stay && !NAVAL.includes(u.id) && !FLYING.includes(u.id)))
+      .map(u => ({ id: u.id, amount: u.amount }));
+    if (opt.anchor && opt.ids.length) {
+      // Anchors that share one travel time are interchangeable; the first listed one is sent.
+      const a = c.units.find(u => u.id === opt.ids[0]);
+      if (a) send.push({ id: a.id, amount: a.amount });
+    }
+    return send;
+  }
+
+  // ---------- boat capacity ----------
+  // By sea, land units ride in transport boats. Capacity and unit sizes come from the game's own data
+  // (GameData.units); a few base values are used when that is not there. Research bonuses count only if the
+  // game reports them in that data.
+  const CAPACITY_FALLBACK = { small_transporter: 10, big_transporter: 26 };
+  const SIZE_FALLBACK = { sword: 1, slinger: 1, archer: 1, hoplite: 1, rider: 3, chariot: 4, catapult: 15 };
+
+  function unitStat(id, key) {
+    try {
+      const u = pageWin.GameData && pageWin.GameData.units && pageWin.GameData.units[id];
+      const v = u && u[key] != null ? Number(u[key]) : NaN;
+      if (Number.isFinite(v)) return v;
+    } catch (e) { /* use the fallback */ }
+    const fb = key === 'capacity' ? CAPACITY_FALLBACK : SIZE_FALLBACK;
+    return fb[id] == null ? null : fb[id];
+  }
+
+  // The Berth research ("cages") adds capacity to every transport boat; the game's unit data only holds the
+  // base value. true / false when the game says, null when it can't be read.
+  const BERTH_BONUS = 6;
+  function hasBerth(townId) {
+    try {
+      const town = pageWin.ITowns.getTown(Number(townId));
+      const r = town.researches();
+      if (typeof r.hasBerth === 'function') return !!r.hasBerth();
+      if (typeof r.get === 'function') return !!r.get('berth');
+      if (typeof r.hasResearch === 'function') return !!r.hasResearch('berth');
+    } catch (e) { /* not readable */ }
+    return null;
+  }
+
+  /** { need, have, short, maybe, unknown[] } for what one option sends by sea, or null over land. */
+  function carryCheck(c, opt) {
+    if (c.route !== 'sea') return null;
+    let need = 0, have = 0, boats = 0;
+    const unknown = [];
+    const berth = hasBerth(c.id);
+    for (const u of unitsToSend(c, opt)) {
+      if (NAVAL.includes(u.id)) {
+        const cap = unitStat(u.id, 'capacity') || 0;
+        have += (cap + (cap && berth ? BERTH_BONUS : 0)) * u.amount;
+        if (cap) boats += u.amount;
+      } else if (!FLYING.includes(u.id)) {   // flying units fly by themselves
+        const size = unitStat(u.id, 'population');
+        if (size == null) unknown.push(u.id); else need += size * u.amount;
+      }
+    }
+    const short = Math.max(0, need - have);
+    // Berth unknown and the boats would carry everything with it: say so softly instead of warning.
+    const maybe = berth === null && short > 0 && short <= boats * BERTH_BONUS;
+    return { need, have, short: maybe ? 0 : short, maybe, berthShort: short, unknown };
+  }
+
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+  // ---------- typing into the game's fields ----------
+  // The game's inputs are components that keep their own state and only pick up real typing. A value
+  // dropped straight into the box shows on screen but is not registered (the game then says that no
+  // units are selected). So type like a person would: focus, key events with key codes, an input event,
+  // change, blur.
+
+  function keyInit(ch) {
+    const named = { Backspace: 8 };
+    if (named[ch]) return { key: ch, code: ch, keyCode: named[ch], which: named[ch] };
+    if (/^\d$/.test(ch)) return { key: ch, code: 'Digit' + ch, keyCode: 48 + +ch, which: 48 + +ch };
+    if (ch === ':') return { key: ':', code: 'Semicolon', keyCode: 186, which: 186, shiftKey: true };
+    const k = ch.toUpperCase().charCodeAt(0);
+    return { key: ch, keyCode: k, which: k };
+  }
+
+  function fireKey(input, type, ch) {
+    const init = Object.assign({ bubbles: true, cancelable: true, view: pageWin }, keyInit(ch));
+    if (type === 'keypress') init.charCode = ch.charCodeAt(0);
+    input.dispatchEvent(new KeyboardEvent(type, init));
+  }
+
+  const nativeValue = (input, v) => Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, v);
+
+  /** Replace what is in the field with `value`. Per-character typing for plain boxes; for spinners
+   *  (which check every keystroke against a range) the whole value goes in at once, like pasting. */
+  async function typeInto(input, value, asPaste, keepOld) {
+    if (!input) return false;
+    try { input.focus({ preventScroll: true }); } catch (e) { /* not focusable right now */ }
+
+    // keepOld: replace the text in one step, so a filtered list never passes through the empty (unfiltered) state
+    if (input.value && !(keepOld && value && asPaste)) {                       // select all + delete
+      fireKey(input, 'keydown', 'Backspace');
+      nativeValue(input, '');
+      input.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'deleteContentBackward' }));
+      fireKey(input, 'keyup', 'Backspace');
+    }
+    if (value && asPaste) {
+      nativeValue(input, value);
+      input.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertFromPaste', data: value }));
+      fireKey(input, 'keyup', value.slice(-1));
+    } else {
+      let typed = '';
+      for (const ch of value) {
+        fireKey(input, 'keydown', ch);
+        fireKey(input, 'keypress', ch);
+        typed += ch;
+        nativeValue(input, typed);
+        input.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: ch }));
+        fireKey(input, 'keyup', ch);
+      }
+    }
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+    try { input.blur(); } catch (e) { /* ignore */ }
+    await sleep(25);                         // let handlers that wait a tick finish
+    return input.value === value;
+  }
+
+  /** The city's row if it is the selected one with its form open, else null. */
+  function openRow(id) {
+    const root = document.querySelector('.attack_planner');
+    const rows = root ? Array.from(root.querySelectorAll('.helper_row.selected[data-town_id="' + id + '"]')) : [];
+    return rows.find(r => r.querySelector('.plan_specification .time, .plan_specification .js-spinner-time')) || null;
+  }
+
+  /** Types the city's name into the planner's own "search in towns" box, which brings its row up. */
+  async function searchRow(root, c, find) {
+    const input = root && root.querySelector('.txt_search_in_towns input');
+    if (!input) return false;
+    const waitFor = async ms => {
+      for (const end = Date.now() + ms; Date.now() < end;) {
+        await sleep(80);
+        if (find()) { await sleep(150); return !!find(); }
+      }
+      return false;
+    };
+    // First swap the name in one step (no flash of the full list); if the list does not react, type it key by key.
+    if (await typeInto(input, c.name, true, true) && await waitFor(1500)) return true;
+    if (!(await typeInto(input, c.name, false))) return false;
+    return waitFor(2500);
+  }
+
+  /** Empties the planner's "search in towns" box so the full list is back (a name left in it hides every
+   *  other city). Returns true when a filter was removed. */
+  async function clearSearch(root) {
+    const input = root && root.querySelector('.txt_search_in_towns input');
+    if (!input || !input.value) return false;
+    await typeInto(input, '', false);
+    if (input.value) { nativeValue(input, ''); input.dispatchEvent(new Event('change', { bubbles: true })); }
+    await sleep(450);   // the list re-renders
+    return true;
+  }
+
+  /** The vertically scrollable element that holds the planner's rows, or null. */
+  function listScroller(root) {
+    const any = root && root.querySelector('.units_info .helper_row, .town_info .helper_row');
+    for (let n = any && any.parentElement; n && n !== document.documentElement; n = n.parentElement) {
+      if (n.scrollHeight > n.clientHeight + 4 && /auto|scroll/.test(getComputedStyle(n).overflowY)) return n;
+    }
+    return null;
+  }
+
+  /** Scrolls the planner's list (up and down only, never sideways) until `find()` returns a row. */
+  async function scrollToRow(root, find) {
+    const sc = listScroller(root);
+    if (!sc) return false;
+    const keep = sc.scrollTop;
+    const step = Math.max(40, Math.floor(sc.clientHeight * 0.7));
+    for (let top = 0; top <= sc.scrollHeight; top += step) {
+      sc.scrollTop = top;
+      for (let i = 0; i < 6; i++) { await sleep(40); if (find()) break; }
+      const row = find();
+      if (row) {
+        const r = row.getBoundingClientRect(), b = sc.getBoundingClientRect();
+        sc.scrollTop += r.top - b.top - b.height / 2 + r.height / 2;   // centre it
+        await sleep(80);
+        if (find()) return true;
+      }
+    }
+    sc.scrollTop = keep;
+    return false;
+  }
+
+  /** Opens the city's form by clicking its row in the planner, like you would. This only selects the
+   *  row (nothing is added or sent). Returns { row } or { why: 'missing' | 'noopen' }. */
+  async function ensureSelected(c) {
+    let row = openRow(c.id);
+    if (row) return { row };
+    const root = document.querySelector('.attack_planner');
+    const find = () => root && root.querySelector('.units_info .helper_row[data-town_id="' + c.id + '"]');
+    // The planner only renders the rows that are on screen, so scroll its list until this one appears.
+    // A name left in the search box by the previous Fill hides all other cities: empty it first.
+    if (!find() && !(await searchRow(root, c, find))) {
+      await clearSearch(root);
+      if (!(await scrollToRow(root, find))) return { why: 'missing' };
+    }
+
+    const waitOpen = async ms => {
+      for (const end = Date.now() + ms; Date.now() < end;) {
+        await sleep(50);
+        const r = openRow(c.id);
+        if (r) return r;
+      }
+      return null;
+    };
+    // A full mouse sequence, as a real click sends it (some game handlers listen for mousedown / mouseup).
+    const click = el => ['mousedown', 'mouseup', 'click'].forEach(type =>
+      el.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, view: pageWin, button: 0 })));
+
+    // Keep the row in the middle of the list while clicking: the game only reacts to rows it has drawn.
+    const centre = () => {
+      const t = find(), sc = listScroller(root);
+      if (!t || !sc) return;
+      const r = t.getBoundingClientRect(), bx = sc.getBoundingClientRect();
+      if (r.top < bx.top || r.bottom > bx.bottom) sc.scrollTop += r.top - bx.top - bx.height / 2 + r.height / 2;
+    };
+    // First the row's own click area, then the row itself. A row that is marked selected without its form
+    // open is clicked again from the second try on (that toggles it off and on), since a half-open row
+    // would otherwise never open.
+    const picks = [r => r.querySelector('.click_detection') || r, r => r, r => r.querySelector('td') || r,
+      r => r.querySelector('.click_detection') || r, r => r];
+    for (let i = 0; i < picks.length; i++) {
+      const target = find();
+      if (!target) break;
+      centre();
+      await sleep(60);
+      const t2 = find();
+      if (!t2) break;
+      if (!t2.classList.contains('selected') || i >= 1) click(picks[i](t2));
+      row = await waitOpen(i === 0 ? 1500 : 1200);
+      if (row) return { row };
+    }
+    let diag = '';
+    try {
+      const t = find();
+      diag = t ? ('row found, ' + (t.classList.contains('selected') ? 'selected' : 'not selected') + ', ' +
+        (t.querySelector('.plan_specification') ? 'form present but no time field' : 'no form')) : 'row vanished';
+      console.debug('[planner script] row did not open', c.id, t && t.className, diag);
+    } catch (e) { /* diagnostics only */ }
+    return { why: 'noopen', diag };
+  }
+
+  /** Scroll positions of an element and everything around it, so they can be put back after typing. */
+  function saveScroll(el) {
+    const list = [];
+    for (let n = el; n; n = n.parentElement) list.push([n, n.scrollLeft, n.scrollTop]);
+    const w = [pageWin.pageXOffset, pageWin.pageYOffset];
+    return () => {
+      list.forEach(([n, l, t]) => { if (n.scrollLeft !== l) n.scrollLeft = l; if (n.scrollTop !== t) n.scrollTop = t; });
+      if (pageWin.pageXOffset !== w[0] || pageWin.pageYOffset !== w[1]) pageWin.scrollTo(w[0], w[1]);
+    };
+  }
+
+  /** Selects "attack" or "support" in the row's form (the radio buttons next to the arrival time). */
+  async function setCommandType(row, type) {
+    const find = () => row.querySelector('.rb_attack_type .option[name="' + type + '"]');
+    const optEl = find();
+    if (!optEl) return false;
+    const click = el => ['mousedown', 'mouseup', 'click'].forEach(t =>
+      el.dispatchEvent(new MouseEvent(t, { bubbles: true, cancelable: true, view: pageWin, button: 0 })));
+    for (const pick of [e => e, e => e.querySelector('.pointer') || e]) {
+      if (find().classList.contains('checked')) return true;
+      click(pick(find()));
+      await sleep(80);
+    }
+    return find().classList.contains('checked');
+  }
+
+  /** Changing the dropdown also switches the form that is open right now (not only later Fills). */
+  async function applyTypeToOpenForm() {
+    const root = document.querySelector('.attack_planner');
+    if (!root) return;
+    for (const row of Array.from(root.querySelectorAll('.helper_row.selected'))) {
+      if (row.querySelector('.rb_attack_type')) await setCommandType(row, state.type);
+    }
+  }
+
+  async function fillPlanner(c, opt, rowArg) {
+    const row = rowArg || openRow(c.id);
+    if (!row) {
+      return { ok: false, msg: 'Select ' + c.name + ' in the planner first (click its row so its form opens), then press Fill again.' };
+    }
+
+    const restoreScroll = saveScroll(row);
+    let bad = 0;
+    if (!(await setCommandType(row, state.type))) bad++;
+    const send = unitsToSend(c, opt);
+    for (const input of Array.from(row.querySelectorAll('.textboxes_row .textbox[data-unitid] input'))) {
+      const id = input.closest('.textbox').dataset.unitid;
+      const want = send.find(u => u.id === id);
+      const text = want ? String(want.amount) : '';
+      if (!text && !input.value) continue;   // nothing to type and nothing to clear
+      if (!(await typeInto(input, text, false))) bad++;
+    }
+
+    let when = '';
+    const limit = currentLimit();
+    if (state.mode === 'arrive' && limit && limit.arrive) {
+      const d = limit.arrive, spec = row.querySelector('.plan_specification');
+      const f = sel => spec.querySelector(sel + ' input');
+      for (const [sel, v] of [['.js-spinner-day', String(d.getUTCDate())], ['.js-spinner-month', String(d.getUTCMonth() + 1)],
+        ['.js-spinner-year', String(d.getUTCFullYear())], ['.js-spinner-time', fmtClock(d)]]) {
+        if (!(await typeInto(f(sel), v, true))) bad++;
+      }
+      when = ', arrival ' + d.getUTCDate() + '.' + (d.getUTCMonth() + 1) + '.' + d.getUTCFullYear() + ' ' + fmtClock(d);
+    }
+
+    restoreScroll();
+    const what = c.name + (opt.anchor ? ' + ' + opt.label : '') + (state.type === 'support' ? ' (support)' : '') + when;
+    if (bad) return { ok: false, msg: 'Some fields did not take the value for ' + what + '. Check the form.' };
+    const carry = carryCheck(c, opt);
+    const warn = !!(carry && carry.short > 0);
+    return {
+      ok: true, warn,
+      msg: 'Filled ' + what + '. Check the form, then press the planner\'s add button.' +
+        (warn ? ' Warning: the boats carry ' + carry.have + ' of ' + carry.need + ' units (short by ' + carry.short + ').' : ''),
+    };
+  }
+
+  let toastEl = null, toastTimer = null;
+  function toast(msg, good, ms) {
+    if (!toastEl) {
+      toastEl = document.createElement('div');
+      toastEl.className = 'apm-toast';
+      document.body.appendChild(toastEl);
+    }
+    toastEl.textContent = msg;
+    toastEl.classList.toggle('bad', !good);
+    toastEl.style.display = '';
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { toastEl.style.display = 'none'; }, ms || 7000);
+  }
+
+  let filling = false;
+  async function onFill(c, opt) {
+    if (filling) return;
+    if (scanning) { toast('Still scanning the list - try again in a moment.', false, 3000); return; }
+    filling = true;
+    try {
+      // The list briefly shows other cities while the search and the row click settle: keep it out of sight.
+      // (A list filtered to one city does not scroll, so then hide the two row columns themselves.)
+      const plannerRoot = document.querySelector('.attack_planner');
+      const sc0 = listScroller(plannerRoot);
+      const hideEls = (sc0 ? [sc0] : plannerRoot ? [plannerRoot.querySelector('.units_info'), plannerRoot.querySelector('.town_info')] : [])
+        .filter(Boolean);
+      hideEls.forEach(el => el.style.setProperty('visibility', 'hidden', 'important'));
+      let sel;
+      try { sel = await ensureSelected(c); }
+      finally { hideEls.forEach(el => el.style.removeProperty('visibility')); }
+      let r;
+      if (sel.row) r = await fillPlanner(c, opt, sel.row);
+      else if (sel.why === 'missing') {
+        r = { ok: false, msg: c.name + ' is not in the planner list right now. Scroll to it (only some cities are shown at a time) and press Fill again.' };
+      } else {
+        r = { ok: false, msg: 'The planner did not open ' + c.name + ' (' + (sel.diag || 'unknown') + '). Click its row yourself, then press Fill again.' };
+      }
+      toast(r.msg, r.ok && !r.warn, r.warn || !r.ok ? 12000 : undefined);
+      if (r.ok) {
+        pending = { id: String(c.id), kind: opt.anchor ? opt.ids[0] : 'main' };
+        lastKind = pending.kind;
+        closeOverlay();   // the overlay covers the planner, so get it out of the way
+        showNextBar();
+      } else if (sel.row) {
+        closeOverlay();   // the form is open but a field did not take: the planner must be visible to fix it
+      }
+    } finally {
+      filling = false;
+    }
+  }
+
+  // ---------- fill next ----------
+  // After a Fill the cards step aside and a small bar offers the next city, so working down a list is one
+  // click per city (plus the planner's own add button). A city counts as done when its add button is clicked.
+
+  let barEl = null;
+  function hideNextBar() { if (barEl) { barEl.remove(); barEl = null; } }
+
+  /** The option to use for the next city: the same kind as the last Fill (main force or that anchor). */
+  function pickOption(entry) {
+    const opts = cityOptions(entry, state.anchorMax, currentLimit());
+    if (!opts.length) return null;
+    if (lastKind !== 'main') {
+      const same = opts.find(o => o.anchor && o.ids.includes(lastKind));
+      if (same) return same;
+    }
+    return opts.find(o => !o.anchor) || opts[0];
+  }
+
+  function nextCandidate() {
+    for (const id of queueIds) {
+      if (doneIds.has(id) || (pending && pending.id === id)) continue;
+      const e = cache.get(id);
+      const opt = e && pickOption(e);
+      if (opt) return { e, opt };
+    }
+    return null;
+  }
+
+  function showNextBar() {
+    hideNextBar();
+    if (!queueIds.length) return;
+    const bar = document.createElement('div');
+    bar.className = 'apm-nextbar';
+    // Fixed order and widths (info text last, truncated) so the buttons never jump between updates.
+    const info = document.createElement('span');
+    info.className = 'apm-nextinfo';
+    const cur = pending && cache.get(pending.id);
+    const done = queueIds.filter(id => doneIds.has(id)).length;
+    info.textContent = (cur ? 'Filled ' + cur.name + ' - add it in the planner. ' : '') + done + ' of ' + queueIds.length + ' added';
+    info.title = info.textContent;
+    bar.appendChild(info);
+    const next = nextCandidate();
+    if (next) {
+      const fillBtn = buildButton('Fill next: ' + next.e.name + (next.opt.anchor ? ' + ' + next.opt.label : ''),
+        () => onFill(next.e, next.opt), 320);
+      fillBtn.dataset.fit = fillBtn.querySelector('.apm-btn-label').textContent;   // keep the fixed width
+      fillBtn.classList.add('apm-nextfill');
+      bar.appendChild(fillBtn);
+    } else {
+      const gap = document.createElement('div');
+      gap.className = 'apm-nextgap';
+      bar.appendChild(gap);
+    }
+    bar.appendChild(buildButton('Dismiss', hideNextBar, 70));
+    // Attach to the bottom of the planner's panel; the panel's ResizeObserver then shrinks the planner to fit.
+    const host = lastRoot && lastRoot.parentElement;
+    const panel = host && host.querySelector(':scope > .apm-rm-panel');
+    if (panel) {
+      panel.appendChild(bar);
+    } else {
+      bar.classList.add('apm-float');   // planner not found: fall back to the floating bar
+      document.body.appendChild(bar);
+    }
+    barEl = bar;
+    bar.querySelectorAll('.button_new').forEach(fitButton);
+  }
+
+  // The planner's own add button is what really adds the command; only watch for it (never press it).
+  document.addEventListener('click', ev => {
+    const btn = ev.target && ev.target.closest && ev.target.closest('.btn_add_plan');
+    if (!btn || btn.classList.contains('disabled') || !pending) return;
+    doneIds.add(pending.id);
+    pending = null;
+    if (barEl) showNextBar();   // refresh the counts and offer the next city
+  }, true);
+
+  function buildFillButton(c, opt, text) {
+    const b = buildButton(text, () => onFill(c, opt), 40);
+    b.classList.add('apm-fillbtn');
+    b.title = 'Type this into the planner form (you still press its add button)';
+    return b;
+  }
+
+  /** Size the card buttons to their label, then shrink them (zoom) so the time rows stay compact. */
+  function fitFillButtons(root) {
+    root.querySelectorAll('.apm-fillbtn:not(.apm-zoom)').forEach(b => {
+      fitButton(b);                              // measured at full size
+      if (b.dataset.fit) b.classList.add('apm-zoom');
+    });
+  }
+
+  // ---------- jumping to a city ----------
+  // Same approach as the Multi Checker script: use the game's own town-switch functions. A game town link
+  // (the gp_town_link class or a #hash link) would open the game's town popup menu instead, which is not
+  // wanted here, so the card links are plain "#" links that call the switch themselves.
+
+  function findTown(townId) {
+    const T = pageWin.ITowns;
+    if (typeof T?.getTown === 'function') {
+      const town = T.getTown(townId);
+      if (town) return town;
+    }
+    const towns = typeof T?.getTowns === 'function' ? T.getTowns() : null;
+    if (!towns) return null;
+    if (typeof towns.get === 'function') return towns.get(townId) || towns.get(String(townId)) || null;
+    return towns[townId] || towns[String(townId)] ||
+      Object.values(towns).find(t => String(typeof t.getId === 'function' ? t.getId() : t.id) === String(townId)) || null;
+  }
+
+  /** Switch to a town with the game's own functions. Returns the one that worked, or '' if none did. */
+  function switchToTown(townId) {
+    const n = Number(townId);
+    const id = Number.isFinite(n) ? n : townId;
+    try {
+      if (typeof pageWin.HelperTown?.townSwitch === 'function') { pageWin.HelperTown.townSwitch(id); return 'townSwitch'; }
+      if (typeof pageWin.HelperTown?.switchTown === 'function') { pageWin.HelperTown.switchTown(id); return 'switchTown'; }
+      const town = findTown(townId);
+      if (town && typeof pageWin.WMap?.mapJump === 'function') { pageWin.WMap.mapJump(town, true); return 'mapJump'; }
+    } catch (e) { /* fall through: reported by the caller */ }
+    return '';
+  }
+
+  /** The city name on a card: a link that jumps to the city. The cards stay open. */
+  function buildTownLink(c) {
+    if (!/^\d+$/.test(String(c.id))) {
+      const span = document.createElement('span');
+      span.textContent = c.name;
+      return span;
+    }
+    const a = document.createElement('a');
+    a.className = 'apm-town-link';
+    a.href = '#';
+    a.dataset.townId = String(c.id);
+    a.textContent = c.name;
+    a.title = 'Jump to ' + c.name;
+    a.addEventListener('click', ev => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (!switchToTown(c.id)) toast('Could not jump to ' + c.name + ': the game\'s town switch was not found.', false);
+    });
+    return a;
+  }
+
+  /** One city as a unit-strength card: its travel time(s), then land units on top and boats below.
+   *  The icons are the game's own CSS sprites (already loaded by the page), so building a card makes
+   *  no network requests. */
+  function buildCard(c) {
+    const card = document.createElement('div');
+    card.className = 'apm-card';
+
+    const head = document.createElement('div');
+    head.className = 'apm-card-head';
+    const name = document.createElement('span');
+    name.className = 'apm-card-name';
+    name.appendChild(buildTownLink(c));
+    if (doneIds.has(String(c.id))) {
+      card.classList.add('done');
+      name.insertBefore(document.createTextNode('\u2713 '), name.firstChild);
+    }
+    head.appendChild(name);
+    card.appendChild(head);
+
+    // One time line per option (the main force, then each anchor), each with its own Fill button on the
+    // right: the same layout for every city, with or without anchors.
+    const times = document.createElement('div');
+    times.className = 'apm-times';
+    if (!c.options.length) {
+      const row = document.createElement('div');
+      row.className = 'apm-time-row';
+      const label = document.createElement('span');
+      label.className = 'apm-time-label';
+      label.textContent = 'Nothing to send';
+      const t = document.createElement('span');
+      t.className = 'apm-card-time';
+      t.textContent = '-';
+      row.append(label, t);
+      times.appendChild(row);
+    }
+    c.options.forEach(o => {
+      const row = document.createElement('div');
+      row.className = 'apm-time-row';
+      const label = document.createElement('span');
+      label.className = 'apm-time-label';
+      label.textContent = (o.anchor ? '+ ' : '') + o.label;
+      label.title = o.label;
+      const t = document.createElement('span');
+      t.className = 'apm-card-time ' + o.status;
+      t.textContent = o.time;
+      row.append(label, t, buildFillButton(c, o, 'Fill'));
+      times.appendChild(row);
+      if (o.leave) {
+        const leave = document.createElement('div');
+        leave.className = 'apm-time-leave';
+        leave.textContent = 'leave ' + o.leave;
+        times.appendChild(leave);
+      }
+      if (o.carry && o.carry.short > 0) {
+        const w = document.createElement('div');
+        w.className = 'apm-carry';
+        w.textContent = '\u26A0 boats carry ' + o.carry.have + ' of ' + o.carry.need + ' units';
+        w.title = 'Short by ' + o.carry.short + ' units of capacity' +
+          (o.carry.unknown.length ? ' (and the size of ' + o.carry.unknown.join(', ') + ' is unknown)' : '') +
+          '. Research bonuses may not be included.';
+        times.appendChild(w);
+      } else if (o.carry && o.carry.maybe) {
+        const w = document.createElement('div');
+        w.className = 'apm-carry unsure';
+        w.textContent = '? fits only with Berth';
+        w.title = 'Boats carry ' + o.carry.have + ' of ' + o.carry.need + ' units without the Berth research; the game did not say whether it is researched.';
+        times.appendChild(w);
+      } else if (o.carry && o.carry.unknown.length) {
+        const w = document.createElement('div');
+        w.className = 'apm-carry unsure';
+        w.textContent = '? capacity not checked';
+        w.title = 'The size of ' + o.carry.unknown.join(', ') + ' is unknown, so the boats could not be checked.';
+        times.appendChild(w);
+      }
+    });
+    card.appendChild(times);
+
+    const { land, naval } = splitUnits(c);
+    [land, naval].forEach((group, gi) => {
+      if (!group.length) return;
+      if (gi === 1 && land.length) {
+        const sep = document.createElement('div');
+        sep.className = 'apm-card-sep';
+        card.appendChild(sep);
+      }
+      const grid = document.createElement('div');
+      grid.className = 'apm-grid';
+      group.forEach(u => {
+        const cell = document.createElement('div');
+        cell.className = 'apm-u';
+        cell.title = u.id;
+        const icon = document.createElement('div');
+        icon.className = 'unit_icon40x40 ' + u.id;
+        const amount = document.createElement('span');
+        amount.className = 'apm-n';
+        amount.textContent = String(u.amount);
+        cell.append(icon, amount);
+        grid.appendChild(cell);
+      });
+      card.appendChild(grid);
+    });
+    return card;
+  }
+
+  // ---------- forum code ----------
+  // BBCode for the in-game forum: [town]id[/town] links, [color], and [table] in the game's own table
+  // syntax ([**] header row, [*] row, [||] header cell, [|] cell).
+
+  function troopsText(c) {
+    const { land, naval } = splitUnits(c);
+    const fmt = g => g.map(u => u.amount + ' ' + unitName(u.id)).join(', ');
+    return [fmt(land), fmt(naval)].filter(Boolean).join(' / ');
+  }
+
+  const STATUS_COLOUR = { ok: '#1f6b1f', late: '#9a2222' };
+  const bbSafe = text => String(text).replace(/[\[\]]/g, '');
+
+  function bbCity(c) {
+    if (/^\d+$/.test(String(c.id))) return '[town]' + c.id + '[/town]';
+    return '[b]' + bbSafe(c.name) + '[/b]';
+  }
+
+  /** One option's time, coloured by status, with its leave time in "Arrive by" mode. No labels, no unit names. */
+  function bbTimeOnly(o) {
+    const col = STATUS_COLOUR[o.status];
+    const time = col ? '[color=' + col + ']' + o.time + '[/color]' : o.time;
+    return time + (o.leave ? ' (leave ' + o.leave + ')' : '');
+  }
+
+  /** All travel-time options of a city on one line, with leave times in "Arrive by" mode. */
+  function bbTimes(c) {
+    if (!c.options.length) return '-';
+    if (state.timesOnly) return c.options.map(bbTimeOnly).join(' / ');
+    return c.options.map(o => {
+      const text = bbTimeOnly(o);
+      return c.options.length > 1 ? (o.anchor ? '+ ' : '') + bbSafe(o.label) + ': ' + text : text;
+    }).join(' / ');
+  }
+
+  function bbHeader() {
+    const lines = [];
+    if (target.id != null) lines.push('[b]Target:[/b] [town]' + target.id + '[/town]');
+    const t = state.time.trim();
+    if (t) lines.push(state.mode === 'arrive' ? '[b]Arrive by:[/b] ' + t : '[b]Max travel time:[/b] ' + t);
+    return lines.length ? lines.join('\n') + '\n' : '';
+  }
+
+  // The in-game notes refuse text with more than 500 "[" characters, so long forum code is cut into parts
+  // that each stay under that. Rows are never cut in half; every table part repeats the header row.
+  const BB_BRACKET_LIMIT = 480;  // a little under 500 as a safety margin
+  const bracketCount = str => (str.match(/\[/g) || []).length;
+
+  function bbSplit(first, rest, rows, suffix, joiner, measure = bracketCount, limit = BB_BRACKET_LIMIT) {
+    const parts = [];
+    let cur = [], pre = first;
+    const flush = () => {
+      if (!cur.length) return;
+      parts.push(pre + cur.join(joiner) + suffix);
+      pre = rest;
+      cur = [];
+    };
+    rows.forEach(r => {
+      if (cur.length && measure(pre + cur.join(joiner) + joiner + r + suffix) > limit) flush();
+      cur.push(r);
+    });
+    flush();
+    return parts.length ? parts : [first + suffix];
+  }
+
+  /** Returns an array of forum-code parts (one element when it all fits). */
+  function bbTable(cards) {
+    let head, rows;
+    if (state.timesOnly) {
+      // City | Time 1 | Time 2 | Time 3 ... one column per travel-time option, no labels or troops.
+      // A "|" ends every cell except the last of a row so the columns stay visually apart.
+      const cols = Math.max(1, ...cards.map(c => c.options.length));
+      const SEP = cols > 1 ? ' [color=#888888]|[/color]' : '';
+      const join = cells => cells.map((t, i) => t + (i < cells.length - 1 ? SEP : '')).join('[|]');
+      const names = ['City'].concat(Array.from({ length: cols }, (_, i) => cols > 1 ? 'Time ' + (i + 1) : 'Time'));
+      head = '[**]' + join(names).replace(/\[\|\]/g, '[||]') + '[/**]';
+      rows = cards.map(c => {
+        const cells = [bbCity(c)];
+        for (let i = 0; i < cols; i++) cells.push(c.options[i] ? bbTimeOnly(c.options[i]) : '-');
+        return '[*]' + join(cells) + '[/*]';
+      });
+    } else {
+      head = '[**]City[||]Time[||]Troops[/**]';
+      rows = cards.map(c =>
+        '[*]' + bbCity(c) + '[|]' + bbTimes(c) + '[|]' + (bbSafe(troopsText(c)) || '-') + '[/*]');
+    }
+    return bbSplit(bbHeader() + '[table]' + head, '[table]' + head, rows, '[/table]', '');
+  }
+
+  function bbList(cards) {
+    const lines = cards.map(c => {
+      if (state.timesOnly) return bbCity(c) + ' - ' + (c.options.length ? c.options.map(bbTimeOnly).join(' / ') : '-');
+      const troops = bbSafe(troopsText(c));
+      return bbCity(c) + ' - ' + bbTimes(c) + (troops ? '\n' + troops : '');
+    });
+    return bbSplit(bbHeader(), '', lines, '', state.timesOnly ? '\n' : '\n\n');
+  }
+
+  // ---------- image of the cards ----------
+  // Paints the cards view onto a canvas by reading the real layout of the overlay (positions, colours,
+  // fonts, sprite backgrounds, the Fill buttons), so the picture is the cards exactly as on screen.
+  // The game's images are fetched with CORS first; if the image server does not allow that, they are
+  // fetched through the userscript manager (GM_xmlhttpRequest), which has no such limit.
+  const spriteCache = new Map();
+  const absUrl = u => { try { return new URL(u, location.href).href; } catch (e) { return u; } };
+
+  function loadImg(src, cors) {
+    return new Promise(resolve => {
+      const img = new Image();
+      if (cors) img.crossOrigin = 'anonymous';
+      img.onload = () => resolve(img);
+      img.onerror = () => resolve(null);
+      img.src = src;
+    });
+  }
+
+  function gmBlobUrl(url) {
+    return new Promise(resolve => {
+      if (typeof GM_xmlhttpRequest !== 'function') { resolve(null); return; }
+      try {
+        GM_xmlhttpRequest({
+          method: 'GET', url, responseType: 'blob', timeout: 20000,
+          onload: r => resolve(r.status >= 200 && r.status < 300 && r.response ? URL.createObjectURL(r.response) : null),
+          onerror: () => resolve(null), ontimeout: () => resolve(null),
+        });
+      } catch (e) { resolve(null); }
+    });
+  }
+
+  function loadSprite(url) {
+    if (!spriteCache.has(url)) {
+      spriteCache.set(url, (async () => {
+        let img = await loadImg(url, !/^(data|blob):/.test(url));
+        if (!img && !/^(data|blob):/.test(url)) {
+          const blobUrl = await gmBlobUrl(url);
+          if (blobUrl) img = await loadImg(blobUrl, false);
+        }
+        return img;
+      })());
+    }
+    return spriteCache.get(url);
+  }
+
+  /** Split a CSS list on its top-level commas. */
+  function cssList(v) {
+    const out = [];
+    let depth = 0, cur = '';
+    for (const ch of v || '') {
+      if (ch === '(') depth++;
+      if (ch === ')') depth--;
+      if (ch === ',' && !depth) { out.push(cur.trim()); cur = ''; } else cur += ch;
+    }
+    if (cur.trim()) out.push(cur.trim());
+    return out;
+  }
+  const CSS_URL = /url\(\s*["']?([^"')]+?)["']?\s*\)/;
+
+  async function renderCardsImage(sheet) {
+    const sr = sheet.getBoundingClientRect();
+    const W = Math.ceil(sr.width), H = Math.ceil(sr.height);
+    const scale = Math.max(1, Math.min(2, 12000 / H, 12000 / W));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.round(W * scale);
+    canvas.height = Math.round(H * scale);
+    const ctx = canvas.getContext('2d');
+    ctx.scale(scale, scale);
+    ctx.textBaseline = 'middle';
+
+    const rel = r => ({ x: r.left - sr.left, y: r.top - sr.top, w: r.width, h: r.height });
+    const num = v => parseFloat(v) || 0;
+    // CSS zoom (used on the small Fill buttons) scales what the browser draws but not the computed lengths.
+    const zoomOf = el => {
+      let z = 1;
+      for (let n = el; n && n !== sheet.parentElement; n = n.parentElement) z *= num(getComputedStyle(n).zoom) || 1;
+      return z;
+    };
+    const opacityOf = el => {
+      let o = 1;
+      for (let n = el; n && n !== sheet.parentElement; n = n.parentElement) o *= getComputedStyle(n).opacity === '' ? 1 : (num(getComputedStyle(n).opacity));
+      return o;
+    };
+    const SKIP = '.apm-nextbar, input, select, textarea';
+
+    // Load every image used as a background first, so the painting below is one straight pass.
+    const els = [sheet, ...sheet.querySelectorAll('*')];
+    const urls = new Set();
+    els.forEach(el => {
+      cssList(getComputedStyle(el).backgroundImage).forEach(l => { const m = CSS_URL.exec(l); if (m) urls.add(absUrl(m[1])); });
+      if (el.tagName === 'IMG' && el.src) urls.add(absUrl(el.src));
+    });
+    const sprites = new Map();
+    await Promise.all(Array.from(urls).map(async u => sprites.set(u, await loadSprite(u))));
+
+    const paintBackgroundImages = (cs, b, z) => {
+      const layers = cssList(cs.backgroundImage);
+      const poss = cssList(cs.backgroundPosition), sizes = cssList(cs.backgroundSize), reps = cssList(cs.backgroundRepeat);
+      const area = {
+        x: b.x + num(cs.borderLeftWidth) * z, y: b.y + num(cs.borderTopWidth) * z,
+        w: b.w - (num(cs.borderLeftWidth) + num(cs.borderRightWidth)) * z,
+        h: b.h - (num(cs.borderTopWidth) + num(cs.borderBottomWidth)) * z,
+      };
+      let drawn = false;
+      for (let i = layers.length - 1; i >= 0; i--) {
+        const m = CSS_URL.exec(layers[i]);
+        const img = m && sprites.get(absUrl(m[1]));
+        if (!img) continue;
+        const nw = img.naturalWidth * z, nh = img.naturalHeight * z;
+        let w = nw, h = nh;
+        const sz = (sizes[i % sizes.length] || 'auto').split(/\s+/);
+        if (sz[0] === 'cover' || sz[0] === 'contain') {
+          const k = (sz[0] === 'cover' ? Math.max : Math.min)(area.w / nw, area.h / nh);
+          w = nw * k; h = nh * k;
+        } else {
+          const dim = (t, full) => (t === 'auto' || t === undefined ? null : /%$/.test(t) ? full * num(t) / 100 : num(t) * z);
+          const sw = dim(sz[0], area.w), sh = dim(sz[1], area.h);
+          if (sw != null && sh != null) { w = sw; h = sh; }
+          else if (sw != null) { w = sw; h = nh * sw / nw; }
+          else if (sh != null) { h = sh; w = nw * sh / nh; }
+        }
+        const ps = (poss[i % poss.length] || '0% 0%').split(/\s+/);
+        const at = (t, free) => {
+          if (t === undefined) return free / 2;
+          if (t === 'left' || t === 'top') return 0;
+          if (t === 'right' || t === 'bottom') return free;
+          if (t === 'center') return free / 2;
+          return /%$/.test(t) ? free * num(t) / 100 : num(t) * z;
+        };
+        const ox = area.x + at(ps[0], area.w - w), oy = area.y + at(ps[1], area.h - h);
+        const rp = (reps[i % reps.length] || 'repeat').split(/\s+/);
+        const repX = rp[0] === 'repeat' || rp[0] === 'repeat-x';
+        const repY = rp[0] === 'repeat-y' || rp[0] === 'repeat' || rp[1] === 'repeat';
+        const starts = (o, from, len, step, rep) => {
+          if (!rep) return [o];
+          const out = [];
+          for (let t = from + ((((o - from) % step) + step) % step) - step; t < from + len; t += step) out.push(t);
+          return out;
+        };
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(area.x, area.y, area.w, area.h);
+        ctx.clip();
+        ctx.imageSmoothingEnabled = z !== 1;
+        for (const y of starts(oy, area.y, area.h, h, repY)) for (const x of starts(ox, area.x, area.w, w, repX)) ctx.drawImage(img, x, y, w, h);
+        ctx.restore();
+        drawn = true;
+      }
+      return drawn;
+    };
+
+    const parseShadows = (v, fallback, z) => cssList(v).filter(x => x && x !== 'none').map(sh => {
+      const col = /rgba?\([^)]*\)|#[0-9a-f]{3,8}/i.exec(sh);
+      const nums = sh.replace(col ? col[0] : '', '').match(/-?[\d.]+(?:px)?/g) || [];
+      return { color: col ? col[0] : fallback, x: num(nums[0]) * z, y: num(nums[1]) * z, blur: num(nums[2]) * z };
+    });
+
+    // Background of the whole sheet, then every element in document order.
+    ctx.fillStyle = getComputedStyle(sheet).backgroundColor;
+    ctx.fillRect(0, 0, W, H);
+
+    for (const el of els) {
+      if (el !== sheet && el.closest(SKIP)) continue;
+      const r = el.getBoundingClientRect();
+      if (el !== sheet && (r.width === 0 || r.height === 0)) continue;
+      const cs = getComputedStyle(el);
+      if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+      const b = rel(r);
+      const z = zoomOf(el);
+      ctx.save();
+      ctx.globalAlpha = opacityOf(el);
+
+      if (el !== sheet && cs.backgroundColor !== 'rgba(0, 0, 0, 0)' && cs.backgroundColor !== 'transparent') {
+        ctx.fillStyle = cs.backgroundColor;
+        ctx.fillRect(b.x, b.y, b.w, b.h);
+      }
+      const hadImage = el !== sheet && cs.backgroundImage !== 'none' ? paintBackgroundImages(cs, b, z) : false;
+      if (el.tagName === 'IMG') {
+        const img = sprites.get(absUrl(el.src));
+        if (img) ctx.drawImage(img, b.x, b.y, b.w, b.h);
+      }
+      if (!hadImage && el.classList.contains('unit_icon40x40')) {
+        // The game's image could not be loaded: a plain box with the unit id instead.
+        ctx.fillStyle = '#6b5430';
+        ctx.fillRect(b.x, b.y, b.w, b.h);
+        ctx.fillStyle = '#f4e6bd';
+        ctx.font = 'bold 9px Verdana, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText(((el.parentElement && el.parentElement.title) || '').replace(/_/g, ' ').slice(0, 7), b.x + b.w / 2, b.y + 14);
+      }
+      const bw = num(cs.borderTopWidth) * z;
+      if (bw > 0 && cs.borderTopStyle !== 'none') {
+        ctx.strokeStyle = cs.borderTopColor;
+        ctx.lineWidth = bw;
+        ctx.strokeRect(b.x + bw / 2, b.y + bw / 2, b.w - bw, b.h - bw);
+      }
+      if (el.classList.contains('apm-u')) {
+        ctx.strokeStyle = '#5a4220';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(b.x - 0.5, b.y - 0.5, b.w + 1, b.h + 1);
+      }
+
+      // Text: each text node where the browser laid it out, cut with "…" where the page does the same.
+      for (const node of el.childNodes) {
+        if (node.nodeType !== 3 || !node.textContent.trim()) continue;
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        const tr = range.getBoundingClientRect();
+        if (!tr.width) continue;
+        const t = rel(tr);
+        let text = node.textContent.replace(/\s+/g, ' ');
+        if (cs.whiteSpace === 'nowrap' || /^\s|\s$/.test(text)) text = text.trim();
+        ctx.font = cs.fontStyle + ' ' + cs.fontWeight + ' ' + (num(cs.fontSize) * z) + 'px ' + cs.fontFamily;
+        ctx.textAlign = 'left';
+        ctx.fillStyle = cs.color;
+        // The nearest ancestor that clips this text (overflow hidden), and whether it shows an ellipsis.
+        let clipEl = null;
+        for (let n = el; n && n !== sheet; n = n.parentElement) {
+          if (getComputedStyle(n).overflow !== 'visible') { clipEl = n; break; }
+        }
+        ctx.save();
+        if (clipEl) {
+          const c = rel(clipEl.getBoundingClientRect());
+          ctx.beginPath();
+          ctx.rect(c.x, c.y, c.w, c.h);
+          ctx.clip();
+          const room = c.x + c.w - t.x;
+          if (getComputedStyle(clipEl).textOverflow === 'ellipsis' && (t.w > room + 0.2 || ctx.measureText(text).width > room + 0.2)) {
+            while (text.length > 1 && ctx.measureText(text + '\u2026').width > room) text = text.slice(0, -1);
+            text = text.trimEnd() + '\u2026';
+          }
+        }
+        const ty = t.y + t.h / 2 + 0.5;
+        // Text shadows (the unit counts have an outline made of four): the first listed sits on top.
+        parseShadows(cs.textShadow, cs.color, z).reverse().forEach(sh => {
+          ctx.shadowColor = sh.color;
+          ctx.shadowOffsetX = sh.x * scale;
+          ctx.shadowOffsetY = sh.y * scale;
+          ctx.shadowBlur = sh.blur * scale;
+          ctx.fillText(text, t.x, ty);
+        });
+        ctx.shadowColor = 'transparent';
+        ctx.shadowOffsetX = ctx.shadowOffsetY = ctx.shadowBlur = 0;
+        ctx.fillText(text, t.x, ty);
+        ctx.restore();
+      }
+      ctx.restore();
+    }
+    return canvas;
+  }
+
+  const canvasBlob = (canvas, type, quality) =>
+    new Promise((resolve, reject) => canvas.toBlob(b => (b ? resolve(b) : reject(new Error('toBlob failed'))), type, quality));
+
+  let overlayEl = null, overlayKey = null;
+  function closeOverlay() {
+    if (overlayEl) { overlayEl.remove(); overlayEl = null; }
+    if (overlayKey) { document.removeEventListener('keydown', overlayKey); overlayKey = null; }
+  }
+
+  let forumOpen = false;  // whether the forum-code section under the cards is expanded (kept between openings)
+
+  function showOverlay(entries) {
+    closeOverlay();
+    hideNextBar();
+    const ov = document.createElement('div');
+    ov.className = 'apm-ov';
+    ov.addEventListener('click', ev => { if (ev.target === ov) closeOverlay(); });
+
+    const sheet = document.createElement('div');
+    sheet.className = 'apm-sheet';
+    sheet.style.gridTemplateColumns = 'repeat(' + Math.min(entries.length, 4) + ', 188px)';
+    const scroller = document.createElement('div');
+    scroller.className = 'apm-ov-scroll';
+    scroller.appendChild(sheet);
+
+    const area = document.createElement('textarea');
+    area.className = 'apm-ov-code';
+    area.readOnly = true;
+
+    // (Re)build the cards and the forum code from the remembered cities, the current deadline, the anchor
+    // size and the sort / hide settings.
+    let format = 'table';
+    let parts = [''], partIdx = 0;  // forum code, cut into parts that fit the notes' bracket limit
+    const hiddenNote = document.createElement('span');
+    hiddenNote.className = 'apm-hidden-note';
+    const copyLabel = () => parts.length > 1 ? 'Copy part ' + (partIdx + 1) + '/' + parts.length : 'Copy forum code';
+    let copyBtn = null;
+    const showPart = () => {
+      area.value = parts[partIdx];
+      if (copyBtn) {
+        copyBtn.querySelector('.apm-btn-label').textContent = copyLabel();
+        if (copyBtn.offsetParent) fitButton(copyBtn);
+      }
+    };
+    const render = () => {
+      const limit = currentLimit();
+      let cards = entries.map(c => Object.assign({}, c, { options: cityOptions(c, state.anchorMax, limit) }));
+      const isLate = c => !c.options.length || c.options.every(o => o.status === 'late');
+      const fastest = c => (c.options.length ? c.options[0].seconds : 1e12);
+      // Closest to the deadline: the slowest option that still makes it leaves the least spare time.
+      const slack = c => {
+        const ok = c.options.filter(o => o.status === 'ok');
+        return ok.length ? limit.remaining - Math.max(...ok.map(o => o.seconds)) : 1e12 + fastest(c);
+      };
+      let hidden = 0;
+      if (limit && state.late === 'hide') {
+        const kept = cards.filter(c => !isLate(c));
+        hidden = cards.length - kept.length;
+        cards = kept;
+      }
+      cards.sort(limit && state.sort === 'slack' ? (x, y) => slack(x) - slack(y) : (x, y) => fastest(x) - fastest(y));
+      queueIds = cards.map(c => String(c.id));
+      hiddenNote.textContent = hidden ? hidden + ' late hidden' : '';
+
+      sheet.style.gridTemplateColumns = 'repeat(' + Math.max(1, Math.min(cards.length, 4)) + ', 188px)';
+      sheet.textContent = '';
+      if (!cards.length) {
+        const none = document.createElement('div');
+        none.className = 'apm-none';
+        none.textContent = 'All the selected cities miss the deadline.';
+        sheet.appendChild(none);
+      }
+      cards.forEach(c => sheet.appendChild(buildCard(c)));
+      fitFillButtons(sheet);
+      parts = format === 'table' ? bbTable(cards) : bbList(cards);
+      partIdx = Math.min(partIdx, parts.length - 1);
+      showPart();
+    };
+
+    // Strip attached to the bottom of the cards: anchor size on the left, forum code dropdown and
+    // Close on the right. The forum code itself folds out underneath.
+    const sortDd = buildDropdown([{ value: 'fast', name: 'Fastest first' }, { value: 'slack', name: 'Closest to deadline' }],
+      () => state.sort, v => { state.sort = v; save(); render(); }, 150);
+    const lateDd = buildDropdown([{ value: 'show', name: 'Late: show' }, { value: 'hide', name: 'Late: hide' }],
+      () => state.late, v => { state.late = v; save(); render(); }, 100);
+    const anchorBox = buildTextbox(String(state.anchorMax), '1', v => {
+      const n = parseInt(v, 10);
+      if (Number.isFinite(n) && n >= 0) { state.anchorMax = n; save(); render(); }
+    }, 40);
+    const anchor = document.createElement('div');
+    anchor.className = 'apm-ov-anchor';
+    anchor.title = 'Stacks of this many units or fewer count as anchors (e.g. 1 fire ship). 0 turns anchors off.';
+    const anchorLabel = document.createElement('span');
+    anchorLabel.textContent = 'Anchor stacks ≤';
+    anchor.append(anchorLabel, anchorBox);
+
+    copyBtn = buildButton('Copy forum code', async () => {
+      const label = copyBtn.querySelector('.apm-btn-label');
+      let copied = false;
+      try {
+        await navigator.clipboard.writeText(area.value);
+        label.textContent = 'Copied';
+        copied = true;
+      } catch (e) {
+        area.focus();
+        area.select();
+        label.textContent = 'Press Ctrl+C';
+      }
+      if (copied && parts.length > 1) partIdx = (partIdx + 1) % parts.length;  // next click copies the next part
+      if (area.value !== parts[partIdx]) area.value = parts[partIdx];
+      setTimeout(() => { label.textContent = copyLabel(); fitButton(copyBtn); }, 1800);
+    }, 130);
+    copyBtn.title = 'Copies the forum code. When it is too long for one note (500 "[" limit) it is split into parts; each click copies the next part.';
+    const dropBar = document.createElement('div');
+    dropBar.className = 'apm-ov-bar';
+    const timesLabel = () => 'Times only: ' + (state.timesOnly ? 'on' : 'off');
+    const timesBtn = buildButton(timesLabel(), () => {
+      state.timesOnly = !state.timesOnly;
+      save();
+      timesBtn.querySelector('.apm-btn-label').textContent = timesLabel();
+      fitButton(timesBtn);
+      render();
+    }, 110);
+    timesBtn.title = 'Leave the troops out of the forum code and show only the travel times';
+    dropBar.append(
+      buildButton('Table', () => { format = 'table'; partIdx = 0; render(); }, 70),
+      buildButton('List', () => { format = 'list'; partIdx = 0; render(); }, 70),
+      timesBtn,
+      copyBtn);
+    const drop = document.createElement('div');
+    drop.className = 'apm-ov-drop';
+    drop.append(dropBar, area);
+
+    const toggle = document.createElement('div');
+    toggle.className = 'dropdown default';
+    toggle.style.width = '120px';
+    toggle.innerHTML =
+      '<div class="border-left"></div><div class="border-right"></div>' +
+      '<div class="caption">Forum code</div><div class="arrow"></div>';
+    const setOpen = open => {
+      forumOpen = open;
+      drop.style.display = open ? '' : 'none';
+      // Buttons inside a hidden section cannot be measured, so size them once it is visible.
+      if (open) drop.querySelectorAll('.button_new').forEach(fitButton);
+    };
+    toggle.addEventListener('click', ev => { ev.stopPropagation(); setOpen(!forumOpen); });
+
+    const spacer = document.createElement('div');
+    spacer.className = 'apm-spacer';
+    const bar = document.createElement('div');
+    bar.className = 'apm-ov-bar';
+    // Picture of the cards. The clipboard only takes PNG, so Copy image puts a PNG there (it pastes into
+    // Discord, the forum editor and so on).
+    const makeImage = () => renderCardsImage(sheet);
+    const imgBtn = buildButton('Copy image', async () => {
+      const label = imgBtn.querySelector('.apm-btn-label');
+      const reset = () => setTimeout(() => { label.textContent = 'Copy image'; fitButton(imgBtn); }, 1800);
+      label.textContent = 'Drawing...';
+      try {
+        const canvas = await makeImage();
+        await navigator.clipboard.write([new ClipboardItem({ 'image/png': canvasBlob(canvas, 'image/png') })]);
+        label.textContent = 'Copied';
+      } catch (e) {
+        console.error('[Range Manager] copy image failed', e);
+        label.textContent = 'Failed';
+        toast('Could not copy the image (' + (e && e.message ? e.message : e) + ').', false);
+      }
+      fitButton(imgBtn);
+      reset();
+    }, 100);
+    imgBtn.title = 'Copy a picture of the cards to the clipboard (as PNG), ready to paste into Discord';
+    bar.append(anchor, sortDd, lateDd, hiddenNote, spacer, imgBtn, toggle, buildButton('Close', closeOverlay, 70));
+    const foot = document.createElement('div');
+    foot.className = 'apm-ov-foot';
+    foot.append(bar, drop);
+
+    const panel = document.createElement('div');
+    panel.className = 'apm-ov-panel';
+    panel.append(scroller, foot);
+
+    const hint = document.createElement('div');
+    hint.className = 'apm-ov-hint';
+    hint.textContent = 'Fill opens the city in the planner and types its units into the form; you enter the arrival time yourself and press the add button. Copy image puts a picture of the cards on the clipboard, or copy the forum code. Esc closes.';
+
+    ov.append(panel, hint);
+    document.body.appendChild(ov);
+    ov.querySelectorAll('.button_new').forEach(fitButton);
+    setOpen(forumOpen);
+    render();
+    overlayEl = ov;
+    overlayKey = ev => { if (ev.key === 'Escape') closeOverlay(); };
+    document.addEventListener('keydown', overlayKey);
+  }
+
+  function showCards() {
+    const entries = Array.from(checked).filter(id => cache.has(id)).map(id => cache.get(id));
+    if (!entries.length) { alert('Tick some cities first (or use "Check fits").'); return; }
+    showOverlay(entries);
+  }
+
+  function setText(el, text) { if (el.textContent !== text) el.textContent = text; }
+
+  // ---------- main update (idempotent: only touches the DOM when something changed) ----------
+
+  let scheduled = false;
+  function schedule() {
+    if (scheduled) return;
+    scheduled = true;
+    requestAnimationFrame(() => { scheduled = false; run(); });
+  }
+
+  /** Put the badge where it does not cover the city name or its tag: bottom-right first, then a
+   *  shorter text, then the top-right corner (beside the tick box). */
+  function placeBadge(badge, nameBox, full, compact) {
+    const tries = [[false, full]];
+    if (compact !== full) tries.push([false, compact]);
+    tries.push([true, full]);
+    if (compact !== full) tries.push([true, compact]);
+
+    let rects = [];
+    if (nameBox) {
+      const range = document.createRange();
+      range.selectNodeContents(nameBox);
+      // Line boxes of the name and tag only (ignore any tall block rectangles).
+      rects = Array.from(range.getClientRects()).filter(r => r.width > 0 && r.height > 0 && r.height < 24);
+    }
+    for (const [top, text] of tries) {
+      badge.classList.toggle('apm-top', top);
+      setText(badge, text);
+      const b = badge.getBoundingClientRect();
+      const hit = rects.some(r => r.left < b.right + 2 && r.right > b.left - 2 && r.top < b.bottom && r.bottom > b.top);
+      if (!hit) return;
+    }
+    // Nothing fits cleanly: the last try (short text, top corner) stays.
+  }
+
+  // The game rebuilds the planner window as it is scrolled and filtered, so it can be missing from the page for
+  // a split second. Only when it stays gone are the overlay and the "Fill next" bar (which live outside the
+  // planner window) taken down. Ticks and read city data are left alone: they are reset when a planner opens.
+  let goneTimer = null;
+  function plannerGone() {
+    goneTimer = null;
+    if (document.querySelector('.attack_planner')) return;
+    closeOverlay();
+    hideNextBar();
+  }
+
+  function run() {
+    const root = document.querySelector('.attack_planner');
+    if (!root) {
+      if (!goneTimer && (overlayEl || barEl)) goneTimer = setTimeout(plannerGone, 1500);
+      return;
+    }
+    if (goneTimer) { clearTimeout(goneTimer); goneTimer = null; }
+    injectStyle();
+
+    // Ticks and remembered city data belong to one list of cities. Start over when the planner is
+    // opened anew (another target) or when another city group is chosen.
+    const groupCaption = root.querySelector('.dd_town_groups .caption');
+    const group = groupCaption ? groupCaption.textContent.trim() : '';
+    if (root !== lastRoot || group !== lastGroup) {
+      checked.clear();
+      cache.clear();
+      doneIds.clear();
+      pending = null;
+      hideNextBar();
+      lastRoot = root;
+      lastGroup = group;
+    }
+
+    const panel = ensurePanel(root);
+
+    const hSlider = findHSlider(root);
+    if (hSlider && !hSlider.classList.contains('apm-hs')) hSlider.classList.add('apm-hs');
+
+    syncClock();
+    const clockEl = panel.querySelector('.apm-rm-clock');
+    if (clockEl) {
+      const pc = clock.src === 'pc';
+      setText(clockEl, (pc ? 'PC clock ' : 'Server ') + fmtClock(new Date(wallNow())) + (pc ? ' (game clock not found)' : ''));
+      clockEl.classList.toggle('pc', pc);
+      clockEl.title = clock.src === 'page' ? 'Read from the clock in the game\'s top bar'
+        : clock.src === 'data' ? 'Computed from the game\'s clock data' : 'The game\'s server clock was not found, so your PC clock is used';
+    }
+
+    // Another (older) copy of this script on the page leaves elements with the old ap- class names.
+    const legacy = !!document.querySelector('.ap-rm-panel, .ap-badge, .ap-cb');
+    const verEl = panel.querySelector('.apm-rm-ver');
+    if (verEl) {
+      setText(verEl, 'v' + VERSION + (legacy ? ' - an older copy of this script is also running, remove it in Tampermonkey' : ''));
+      verEl.classList.toggle('warn', legacy);
+    }
+    if (legacy && !warnedLegacy) {
+      warnedLegacy = true;
+      toast('An older copy of the Range Manager is also installed. Its boxes are hidden, but remove it in Tampermonkey (Installed userscripts) and reload the game.', false, 20000);
+    }
+
+    const limit = currentLimit();
+    const targetLink = root.querySelector('.target_container a.gp_town_link[href^="#"]');
+    const targetIsland = targetLink ? islandOf(targetLink) : null;
+    target.id = targetLink ? townIdOf(targetLink) : null;
+    target.name = targetLink ? targetLink.textContent.trim() : '';
+
+    const infoRows = {};
+    root.querySelectorAll('.town_info .helper_row[data-town_id]').forEach(r => { infoRows[r.dataset.town_id] = r; });
+
+    let ok = 0, considered = 0;
+    const seen = new Set();
+    root.querySelectorAll('.units_info .helper_row[data-town_id]').forEach(row => {
+      const box = row.querySelector('.units_box');
+      if (!box) return;
+      const info = infoRows[row.dataset.town_id];
+      const townBox = info && info.querySelector('.town_box');
+      if (!townBox) return;
+
+      let badge = townBox.querySelector('.apm-badge');
+      if (!badge) {
+        if (getComputedStyle(townBox).position === 'static') townBox.style.position = 'relative';
+        badge = document.createElement('div');
+        badge.className = 'apm-badge';
+        townBox.appendChild(badge);
+      }
+
+      const nameLink = townBox.querySelector('a.gp_town_link');
+      // The row uses the fastest option the cards would offer (the main force, anchors only slow it down),
+      // so a single slow anchor unit no longer marks a city late when its main force makes it.
+      const stock = readUnits(box, true).filter(u => u.amount > 0);
+      const route = autoRoute(routeFor(nameLink ? islandOf(nameLink) : null, targetIsland), stock);
+      const fastest = cityOptions({ units: stock, route }, state.anchorMax, limit)[0];
+      const eff = fastest ? { seconds: fastest.seconds, unit: fastest.label } : null;
+      const empty = !eff;
+      let status = 'none';
+      let full = route === 'sea' ? 'No boats' : 'No land units';
+      let compact = full;
+      let leaveAt = '';
+      let title = route === 'sea' ? 'No boats in this city' : 'No land units in this city';
+      if (eff) {
+        considered++;
+        full = compact = fmtDuration(eff.seconds);
+        title = (route === 'sea' ? 'By sea' : 'By land') + ', slowest unit: ' + eff.unit;
+        if (limit) {
+          if (eff.seconds <= limit.remaining) {
+            status = 'ok'; ok++;
+            if (limit.arrive) {
+              leaveAt = fmtClock(new Date(limit.arrive.getTime() - eff.seconds * 1000));
+              full += ' | leave ' + leaveAt;
+              title += ', leave at ' + leaveAt;
+            }
+          } else {
+            status = 'late';
+          }
+        }
+      }
+      if (badge.title !== title) badge.title = title;
+      badge.classList.toggle('ok', status === 'ok');
+      badge.classList.toggle('late', status === 'late');
+      badge.classList.toggle('apm-empty', empty);
+      // Re-place only when the text or the name box changed (measuring forces a layout).
+      const nameBox = townBox.querySelector('.town_name_box');
+      const sig = full + '|' + compact + '|' + (nameBox ? nameBox.textContent + '|' + nameBox.clientWidth : '');
+      if (badge.dataset.sig !== sig) {
+        placeBadge(badge, nameBox, full, compact);
+        badge.dataset.sig = sig;
+      }
+      const townId = row.dataset.town_id;
+      seen.add(townId);
+      cache.set(townId, {
+        name: nameLink ? nameLink.textContent.trim() : townId,
+        href: nameLink ? (nameLink.getAttribute('href') || '') : '',
+        units: stock,
+        seconds: eff ? eff.seconds : null,
+        time: eff ? fmtDuration(eff.seconds) : '-',
+        status,
+        id: townId,
+        leave: leaveAt,
+        route,
+      });
+      ensureCheckbox(townBox);
+
+      // Late cities fade completely; cities with nothing to send fade only their name.
+      row.classList.toggle('apm-late', status === 'late' || empty);
+      info.classList.toggle('apm-late', status === 'late');
+      if (nameBox) nameBox.classList.toggle('apm-late', empty && status !== 'late');
+    });
+
+    // Cities scrolled out of view (and so not rendered) keep their last read units; re-judge them against
+    // the current time so the count and Check fits cover the whole list.
+    cache.forEach((c, id) => {
+      if (seen.has(id)) return;
+      const fastest = cityOptions({ units: c.units, route: c.route }, state.anchorMax, limit)[0];
+      if (!fastest) { c.seconds = null; c.time = '-'; c.status = 'none'; c.leave = ''; return; }
+      c.seconds = fastest.seconds;
+      c.time = fmtDuration(fastest.seconds);
+      considered++;
+      c.leave = '';
+      c.status = 'none';
+      if (limit) {
+        if (fastest.seconds <= limit.remaining) {
+          c.status = 'ok'; ok++;
+          if (limit.arrive) c.leave = fmtClock(new Date(limit.arrive.getTime() - fastest.seconds * 1000));
+        } else {
+          c.status = 'late';
+        }
+      }
+    });
+
+    const exportLabel = panel.querySelector('.apm-rm-export .apm-btn-label');
+    if (exportLabel) setText(exportLabel, 'Show cards (' + checked.size + ')');
+    panel.querySelectorAll('.button_new').forEach(fitButton);
+    const statusEl = panel.querySelector('.apm-rm-status');
+    setText(statusEl, limit
+      ? ok + ' of ' + considered + ' make it'
+      : 'Set a time');
+  }
+
+  // ---------- drag the unit table sideways instead of using the slider ----------
+
+  /** The planner's horizontal slider (the one that actually has something to scroll), or null. */
+  function findHSlider(root) {
+    const all = Array.from(root.querySelectorAll('.scrollbar-native.horizontal'));
+    return all.find(e => e.classList.contains('apm-hs')) || all.find(e => e.scrollWidth > e.clientWidth + 2) || null;
+  }
+
+  let drag = null, swallowClick = false;
+  document.addEventListener('mousedown', ev => {
+    const t = ev.target;
+    if (ev.button !== 0 || !t || !t.closest) return;
+    const area = t.closest('.attack_planner .units_info, .attack_planner .units_header');
+    if (!area) return;
+    if (t.closest('input, textarea, select, button, a, .button_new, .dropdown, .textbox, .btn_add_plan')) return;
+    const sl = findHSlider(area.closest('.attack_planner'));
+    if (!sl) return;
+    drag = { sl, x: ev.clientX, left: sl.scrollLeft, moved: false };
+  }, true);
+  document.addEventListener('mousemove', ev => {
+    if (!drag) return;
+    const dx = ev.clientX - drag.x;
+    if (!drag.moved) {
+      if (Math.abs(dx) < 5) return;           // a plain click on a row is not a drag
+      drag.moved = true;
+      document.body.classList.add('apm-dragging');
+    }
+    ev.preventDefault();
+    drag.sl.scrollLeft = drag.left - dx;      // the game follows the slider's scroll event
+  }, true);
+  document.addEventListener('mouseup', () => {
+    if (!drag) return;
+    if (drag.moved) { swallowClick = true; setTimeout(() => { swallowClick = false; }, 60); }
+    document.body.classList.remove('apm-dragging');
+    drag = null;
+  }, true);
+  document.addEventListener('click', ev => {   // a drag must not also open the row it ended on
+    if (!swallowClick) return;
+    swallowClick = false;
+    ev.stopPropagation();
+    ev.preventDefault();
+  }, true);
+  // Shift + mouse wheel over the unit table also scrolls it sideways.
+  document.addEventListener('wheel', ev => {
+    if (!ev.shiftKey || !ev.target || !ev.target.closest) return;
+    const area = ev.target.closest('.attack_planner .units_info, .attack_planner .units_header');
+    const sl = area && findHSlider(area.closest('.attack_planner'));
+    if (!sl) return;
+    ev.preventDefault();
+    sl.scrollLeft += (ev.deltaY || ev.deltaX);
+  }, { capture: true, passive: false });
+
+  // The planner window is created and rebuilt dynamically and its rows are virtualized,
+  // so watch for DOM changes instead of hooking a one-time event.
+  new MutationObserver(schedule).observe(document.body, { childList: true, subtree: true });
+  setInterval(() => { if (state.mode === 'arrive') schedule(); }, 1000);
+})();
